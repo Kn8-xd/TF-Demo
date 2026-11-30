@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "run_id": "mock-001",
+  "timestamp_unix": 1796059015,
+  "model_name": "Qwen2.5-24B-Instruct-Q4_K_M.gguf",
+  "mode": "mock",
+  "tokens_per_sec": 4.5,
+  "time_to_first_token_ms": 5200,
+  "total_tokens": 42,
+  "elapsed_ms": 9333,
+  "link_latency_ms": 113.9,
+  "link_type": "mock",
+  "per_device": [
+    {
+      "device_id": "laptop",
+      "ram_used_gb": 8.75,
+      "ram_peak_gb": 9.0,
+      "temp_c": null,
+      "layer_count": 20
+    },
+    {
+      "device_id": "RZ8N92ZKWHV",
+      "ram_used_gb": 5.25,
+      "ram_peak_gb": 5.4,
+      "temp_c": 32.0,
+      "layer_count": 12
+    }
+  ],
+  "status": "running",
+  "error": null
+}

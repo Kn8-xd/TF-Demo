@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "model_name": "Qwen2.5-24B-Instruct-Q4_K_M.gguf",
+  "model_path": "models/Qwen2.5-24B-Instruct-Q4_K_M.gguf",
+  "model_size_gb": 14.0,
+  "total_layers": 32,
+  "hidden_size": 5120,
+  "fit": "fits_split",
+  "assignments": [
+    {
+      "device": "laptop",
+      "device_id": "laptop",
+      "layer_start": 0,
+      "layer_end": 9,
+      "layer_count": 10,
+      "est_ram_gb": 4.37,
+      "compute": "gpu"
+    },
+    {
+      "device": "laptop",
+      "device_id": "laptop",
+      "layer_start": 10,
+      "layer_end": 19,
+      "layer_count": 10,
+      "est_ram_gb": 4.38,
+      "compute": "cpu"
+    },
+    {
+      "device": "phone",
+      "device_id": "RZ8N92ZKWHV",
+      "layer_start": 20,
+      "layer_end": 31,
+      "layer_count": 12,
+      "est_ram_gb": 5.25,
+      "compute": "phone"
+    }
+  ],
+  "context_gb": 0.5,
+  "total_est_gb": 14.5,
+  "reason": "GPU 10 layers + CPU 10 layers + phone 12 layers, pooled",
+  "warnings": [
+    "Phone will throttle if temp > 45C"
+  ],
+  "calibration": null,
+  "created_at_unix": 1796059015
+}

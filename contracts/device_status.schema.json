@@ -10,6 +10,10 @@
       "type": "string"
     },
     "type": {
+      "enum": [
+        "laptop",
+        "phone"
+      ],
       "title": "Type",
       "type": "string"
     },
@@ -78,10 +82,22 @@
       "title": "Charging"
     },
     "connection": {
+      "enum": [
+        "connected",
+        "disconnected",
+        "unauthorized",
+        "unknown"
+      ],
       "title": "Connection",
       "type": "string"
     },
     "transport": {
+      "enum": [
+        "adb",
+        "tethering",
+        "mock",
+        "none"
+      ],
       "title": "Transport",
       "type": "string"
     },
@@ -96,6 +112,47 @@
       },
       "title": "Warnings",
       "type": "array"
+    },
+    "gpu_name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Gpu Name"
+    },
+    "gpu_vram_total_gb": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Gpu Vram Total Gb"
+    },
+    "gpu_vram_free_gb": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Gpu Vram Free Gb"
+    },
+    "gpu_available": {
+      "default": false,
+      "title": "Gpu Available",
+      "type": "boolean"
     }
   },
   "required": [

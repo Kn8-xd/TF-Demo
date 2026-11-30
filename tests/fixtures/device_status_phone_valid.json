@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "device_id": "RZ8N92ZKWHV",
+  "type": "phone",
+  "model": "SM-M515F",
+  "os": "Android 12",
+  "total_ram_gb": 8.0,
+  "free_ram_gb": 4.57,
+  "usable_ram_gb": 3.57,
+  "cpu": "Snapdragon 730G",
+  "cpu_cores": 8,
+  "temperature_c": 32.0,
+  "battery_pct": 85,
+  "charging": true,
+  "connection": "connected",
+  "transport": "mock",
+  "last_seen_unix": 1796059015,
+  "warnings": [],
+  "gpu_name": null,
+  "gpu_vram_total_gb": null,
+  "gpu_vram_free_gb": null,
+  "gpu_available": false
+}

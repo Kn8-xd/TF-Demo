@@ -60,6 +60,11 @@
       "type": "string"
     },
     "mode": {
+      "enum": [
+        "laptop_only",
+        "split",
+        "mock"
+      ],
       "title": "Mode",
       "type": "string"
     },
@@ -92,6 +97,12 @@
       "title": "Link Latency Ms"
     },
     "link_type": {
+      "enum": [
+        "adb",
+        "tethering",
+        "none",
+        "mock"
+      ],
       "title": "Link Type",
       "type": "string"
     },
@@ -103,6 +114,11 @@
       "type": "array"
     },
     "status": {
+      "enum": [
+        "running",
+        "done",
+        "failed"
+      ],
       "title": "Status",
       "type": "string"
     },

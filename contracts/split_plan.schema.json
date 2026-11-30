@@ -25,6 +25,23 @@
         "est_ram_gb": {
           "title": "Est Ram Gb",
           "type": "number"
+        },
+        "compute": {
+          "anyOf": [
+            {
+              "enum": [
+                "gpu",
+                "cpu",
+                "phone"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Compute"
         }
       },
       "required": [
@@ -66,6 +83,11 @@
       "type": "integer"
     },
     "fit": {
+      "enum": [
+        "fits_laptop",
+        "fits_split",
+        "does_not_fit"
+      ],
       "title": "Fit",
       "type": "string"
     },
