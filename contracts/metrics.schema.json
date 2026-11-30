@@ -1,0 +1,137 @@
+{
+  "$defs": {
+    "PerDeviceMetric": {
+      "properties": {
+        "device_id": {
+          "title": "Device Id",
+          "type": "string"
+        },
+        "ram_used_gb": {
+          "title": "Ram Used Gb",
+          "type": "number"
+        },
+        "ram_peak_gb": {
+          "title": "Ram Peak Gb",
+          "type": "number"
+        },
+        "temp_c": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temp C"
+        },
+        "layer_count": {
+          "title": "Layer Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "device_id",
+        "ram_used_gb",
+        "ram_peak_gb",
+        "layer_count"
+      ],
+      "title": "PerDeviceMetric",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "timestamp_unix": {
+      "title": "Timestamp Unix",
+      "type": "integer"
+    },
+    "model_name": {
+      "title": "Model Name",
+      "type": "string"
+    },
+    "mode": {
+      "title": "Mode",
+      "type": "string"
+    },
+    "tokens_per_sec": {
+      "title": "Tokens Per Sec",
+      "type": "number"
+    },
+    "time_to_first_token_ms": {
+      "title": "Time To First Token Ms",
+      "type": "integer"
+    },
+    "total_tokens": {
+      "title": "Total Tokens",
+      "type": "integer"
+    },
+    "elapsed_ms": {
+      "title": "Elapsed Ms",
+      "type": "integer"
+    },
+    "link_latency_ms": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Link Latency Ms"
+    },
+    "link_type": {
+      "title": "Link Type",
+      "type": "string"
+    },
+    "per_device": {
+      "items": {
+        "$ref": "#/$defs/PerDeviceMetric"
+      },
+      "title": "Per Device",
+      "type": "array"
+    },
+    "status": {
+      "title": "Status",
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Error"
+    }
+  },
+  "required": [
+    "run_id",
+    "timestamp_unix",
+    "model_name",
+    "mode",
+    "tokens_per_sec",
+    "time_to_first_token_ms",
+    "total_tokens",
+    "elapsed_ms",
+    "link_type",
+    "per_device",
+    "status"
+  ],
+  "title": "Metrics",
+  "type": "object"
+}

@@ -1,0 +1,132 @@
+{
+  "$defs": {
+    "SplitAssignment": {
+      "properties": {
+        "device": {
+          "title": "Device",
+          "type": "string"
+        },
+        "device_id": {
+          "title": "Device Id",
+          "type": "string"
+        },
+        "layer_start": {
+          "title": "Layer Start",
+          "type": "integer"
+        },
+        "layer_end": {
+          "title": "Layer End",
+          "type": "integer"
+        },
+        "layer_count": {
+          "title": "Layer Count",
+          "type": "integer"
+        },
+        "est_ram_gb": {
+          "title": "Est Ram Gb",
+          "type": "number"
+        }
+      },
+      "required": [
+        "device",
+        "device_id",
+        "layer_start",
+        "layer_end",
+        "layer_count",
+        "est_ram_gb"
+      ],
+      "title": "SplitAssignment",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "model_name": {
+      "title": "Model Name",
+      "type": "string"
+    },
+    "model_path": {
+      "title": "Model Path",
+      "type": "string"
+    },
+    "model_size_gb": {
+      "title": "Model Size Gb",
+      "type": "number"
+    },
+    "total_layers": {
+      "title": "Total Layers",
+      "type": "integer"
+    },
+    "hidden_size": {
+      "title": "Hidden Size",
+      "type": "integer"
+    },
+    "fit": {
+      "title": "Fit",
+      "type": "string"
+    },
+    "assignments": {
+      "items": {
+        "$ref": "#/$defs/SplitAssignment"
+      },
+      "title": "Assignments",
+      "type": "array"
+    },
+    "context_gb": {
+      "title": "Context Gb",
+      "type": "number"
+    },
+    "total_est_gb": {
+      "title": "Total Est Gb",
+      "type": "number"
+    },
+    "reason": {
+      "title": "Reason",
+      "type": "string"
+    },
+    "warnings": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    },
+    "calibration": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Calibration"
+    },
+    "created_at_unix": {
+      "title": "Created At Unix",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "model_name",
+    "model_path",
+    "model_size_gb",
+    "total_layers",
+    "hidden_size",
+    "fit",
+    "assignments",
+    "context_gb",
+    "total_est_gb",
+    "reason",
+    "created_at_unix"
+  ],
+  "title": "SplitPlan",
+  "type": "object"
+}

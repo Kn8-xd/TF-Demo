@@ -1,0 +1,117 @@
+{
+  "properties": {
+    "schema_version": {
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "device_id": {
+      "title": "Device Id",
+      "type": "string"
+    },
+    "type": {
+      "title": "Type",
+      "type": "string"
+    },
+    "model": {
+      "title": "Model",
+      "type": "string"
+    },
+    "os": {
+      "title": "Os",
+      "type": "string"
+    },
+    "total_ram_gb": {
+      "title": "Total Ram Gb",
+      "type": "number"
+    },
+    "free_ram_gb": {
+      "title": "Free Ram Gb",
+      "type": "number"
+    },
+    "usable_ram_gb": {
+      "title": "Usable Ram Gb",
+      "type": "number"
+    },
+    "cpu": {
+      "title": "Cpu",
+      "type": "string"
+    },
+    "cpu_cores": {
+      "title": "Cpu Cores",
+      "type": "integer"
+    },
+    "temperature_c": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Temperature C"
+    },
+    "battery_pct": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Battery Pct"
+    },
+    "charging": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Charging"
+    },
+    "connection": {
+      "title": "Connection",
+      "type": "string"
+    },
+    "transport": {
+      "title": "Transport",
+      "type": "string"
+    },
+    "last_seen_unix": {
+      "title": "Last Seen Unix",
+      "type": "integer"
+    },
+    "warnings": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "device_id",
+    "type",
+    "model",
+    "os",
+    "total_ram_gb",
+    "free_ram_gb",
+    "usable_ram_gb",
+    "cpu",
+    "cpu_cores",
+    "connection",
+    "transport",
+    "last_seen_unix"
+  ],
+  "title": "DeviceStatus",
+  "type": "object"
+}
