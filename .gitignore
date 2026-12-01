@@ -8,3 +8,4 @@ __pycache__/
 *.pyc
 android/bin/
 bench/results/
+llama.cpp/
