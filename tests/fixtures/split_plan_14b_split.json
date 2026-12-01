@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "model_name": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+  "model_path": "models/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+  "model_size_gb": 8.5,
+  "total_layers": 48,
+  "hidden_size": 5120,
+  "fit": "fits_split",
+  "assignments": [
+    {
+      "device": "laptop",
+      "device_id": "laptop",
+      "layer_start": 0,
+      "layer_end": 25,
+      "layer_count": 26,
+      "est_ram_gb": 4.61,
+      "compute": "gpu"
+    },
+    {
+      "device": "laptop",
+      "device_id": "laptop",
+      "layer_start": 26,
+      "layer_end": 40,
+      "layer_count": 15,
+      "est_ram_gb": 2.66,
+      "compute": "cpu"
+    },
+    {
+      "device": "phone",
+      "device_id": "RZ8N92ZKWHV",
+      "layer_start": 41,
+      "layer_end": 47,
+      "layer_count": 7,
+      "est_ram_gb": 1.24,
+      "compute": "phone"
+    }
+  ],
+  "context_gb": 0.188,
+  "total_est_gb": 8.688,
+  "reason": "Fits split: GPU 26 layers, laptop CPU 15 layers, phone 7 layers. Needs 8.688GB, pooled usable 10.57GB.",
+  "warnings": [
+    "Per-layer sizes estimated from average - GGUF tensors unavailable.",
+    "Pooled speed is bottlenecked by the slowest device (phone) - expect slower tok/s than GPU-only."
+  ],
+  "calibration": null,
+  "created_at_unix": 1796118943
+}

@@ -13,6 +13,7 @@ min_laptop_free_gb = 2.0
 algorithm = "memory"
 context_length = 2048
 max_phone_share_pct = 50
+gpu_headroom_gb = 1.0
 gpu_auto_detect = true
 
 [ports]

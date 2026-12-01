@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "model_name": "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+  "model_path": "models\\Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+  "model_size_gb": 1.797,
+  "total_layers": 36,
+  "hidden_size": 2048,
+  "fit": "fits_laptop",
+  "assignments": [
+    {
+      "device": "laptop",
+      "device_id": "laptop",
+      "layer_start": 0,
+      "layer_end": 35,
+      "layer_count": 36,
+      "est_ram_gb": 1.79,
+      "compute": "cpu"
+    }
+  ],
+  "context_gb": 0.035,
+  "total_est_gb": 1.832,
+  "reason": "Fits on laptop alone: needs 1.832GB, laptop usable 4.1GB.",
+  "warnings": [],
+  "calibration": null,
+  "created_at_unix": 1796118943
+}

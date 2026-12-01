@@ -45,6 +45,34 @@ def _get(reader, name):
         return _to_py(parts[-1])
     return _to_py(getattr(f, "value", None))
 
+def _per_layer_gb(reader, block_count, file_size_gb):
+    """Real per-layer GB from tensor n_bytes. Falls back to average if tensors are missing."""
+    try:
+        layers = [0] * int(block_count)
+        overhead_bytes = 0
+        seen = 0
+        for t in getattr(reader, "tensors", []) or []:
+            name = getattr(t, "name", "") or ""
+            n_bytes = int(getattr(t, "n_bytes", 0) or 0)
+            if name.startswith("blk."):
+                try:
+                    idx = int(name.split(".")[1])
+                except Exception:
+                    continue
+                if 0 <= idx < len(layers):
+                    layers[idx] += n_bytes
+                    seen += 1
+            else:
+                overhead_bytes += n_bytes
+        if seen == 0 or any(v == 0 for v in layers):
+            raise ValueError("no per-layer tensors")
+        per_layer = [round(b / 1024**3, 4) for b in layers]
+        overhead = round(overhead_bytes / 1024**3, 3)
+        return per_layer, overhead, "tensors"
+    except Exception:
+        avg = round(float(file_size_gb) / int(block_count), 4) if block_count else 0.0
+        return [avg] * int(block_count), 0.0, "average"
+
 def read_gguf_info(path):
     p = Path(path)
     if not p.exists():
@@ -56,9 +84,10 @@ def read_gguf_info(path):
     reader = GGUFReader(str(p))
     arch = _get(reader, "general.architecture")
     arch = str(arch) if arch is not None else "llama"
+    file_size_gb = round(p.stat().st_size / 1024**3, 3)
     info = {
         "path": str(p),
-        "file_size_gb": round(p.stat().st_size / 1024**3, 3),
+        "file_size_gb": file_size_gb,
         "file_size_bytes": int(p.stat().st_size),
         "architecture": arch,
         "block_count": _get(reader, f"{arch}.block_count"),
@@ -80,6 +109,10 @@ def read_gguf_info(path):
         info["head_count"] = int(info["head_count"])
     if info.get("head_count_kv") is not None:
         info["head_count_kv"] = int(info["head_count_kv"])
+    per_layer, overhead, source = _per_layer_gb(reader, info["block_count"], file_size_gb)
+    info["per_layer_gb"] = per_layer
+    info["overhead_gb"] = overhead
+    info["per_layer_source"] = source
     return info
 
 if __name__ == "__main__":
