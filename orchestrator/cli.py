@@ -329,7 +329,26 @@ def cmd_up(args):
         ngl = total_layers
         phone_frac = round(phone_layers / total_layers, 3)
         gpu_frac = round(1.0 - phone_frac, 3)
-        split_arg = ["--tensor-split", str(gpu_frac) + "," + str(phone_frac)]
+        # llama.cpp tensor-split order is [RPC/phone, CUDA/laptop]: the first
+        # fraction goes to the phone. Calibrated 2026-12-02: 0.333,0.667 put
+        # 568 MB on the phone; 0.667,0.333 put 1145 MB there.
+        split_arg = ["--tensor-split", str(phone_frac) + "," + str(gpu_frac)]
+        if getattr(args, "tensor_split", None):
+            parts = args.tensor_split.split(",")
+            if len(parts) != 2:
+                raise TFError("TF-ORCH-014", "--tensor-split needs two fractions (phone,laptop), e.g. 0.667,0.333.",
+                              "Run: python tetherflow.py up --model 3B --tensor-split 0.667,0.333")
+            try:
+                vals = [float(x) for x in parts]
+            except ValueError:
+                raise TFError("TF-ORCH-014", "--tensor-split fractions must be numbers, e.g. 0.667,0.333.",
+                              "Run: python tetherflow.py up --model 3B --tensor-split 0.667,0.333")
+            if abs(sum(vals) - 1.0) > 0.01 or any(v < 0 or v > 1 for v in vals):
+                raise TFError("TF-ORCH-014", "--tensor-split fractions must be 0-1 and sum to 1.",
+                              "Run: python tetherflow.py up --model 3B --tensor-split 0.667,0.333")
+            split_arg = ["--tensor-split", args.tensor_split]
+            phone_layers = int(round(vals[0] * total_layers))
+            print("note: using --tensor-split override " + args.tensor_split)
     exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
     if not exe.exists():
         raise TFError("TF-ORCH-002", "llama-server not found: " + str(exe) + ".",
@@ -549,6 +568,7 @@ def main(argv=None):
     p_up = sub.add_parser("up", help="Start the stack and prove the first token.")
     p_up.add_argument("--model", default="3B", help="Model name or .gguf file (default: 3B).")
     p_up.add_argument("--cpu-only", action="store_true", help="Skip the GPU (laptop CPU only; the phone gets no layers in this build).")
+    p_up.add_argument("--tensor-split", default=None, help="Override the phone,laptop split fractions, e.g. 0.333,0.667 (calibration). Default: from the planner.")
     p_up.set_defaults(func=cmd_up)
 
     p_down = sub.add_parser("down", help="Stop the stack.")

@@ -98,3 +98,17 @@ Regressions found by verification (all fixed and re-verified):
 - Fix #10 (check both ports at startup) broke crash recovery: the crashed stack's adb forward still holds 50052, so up refused with TF-ORCH-005. Startup check is now forward-aware: 50052 is skipped when our forward already holds it (is_live()), only a foreign listener blocks.
 
 Verification (2026-12-02): suite 14/14 (Module 1 4/4, Module 2 6/6, config_keys 4/4). doctor 10/10. Mock up end to end + "already up" + mock down clean. Real up + "already up" + status healthy + run.json correct. Crash recovery: taskkill + up reuses phone server (PID 17368) + forward ("reused"), tokens back. down --force: kills the live server by image name, clean. Stack DOWN after re-check.
+## Calibration: tensor-split order (2026-12-02)
+
+The phone held ~1.15 GB (~24 layers) when the orchestrator asked for 12.
+Cause: llama.cpp --tensor-split lists devices RPC-first, so the order is
+[phone, laptop], not [laptop, phone]. Measured on the 3B (36 layers):
+- 0.667,0.333 -> phone 1144.6 MB (~24 layers)
+- 0.333,0.667 -> phone 567.7 MB (~12 layers)
+The mapping is linear: phone holds (first fraction) x model size.
+Fix: split_arg is now built phone-first (str(phone_frac) + "," + str(gpu_frac)),
+and `up` accepts --tensor-split as a phone,laptop override (validated, TF-ORCH-014).
+Verified: default up prints 12 layers to the phone, split 0.333,0.667,
+proof 567.7 MB. The planner's phone-share cap (50%) now means what it says,
+so the 14B split (48 layers) can trust it: a 1/3 phone share is ~2.8 GB,
+inside the phone's ~4.5 GB free.
