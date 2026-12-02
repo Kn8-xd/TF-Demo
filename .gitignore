@@ -9,3 +9,5 @@ __pycache__/
 android/bin/
 bench/results/
 llama.cpp/
+llama-android/
+llama-android.tar.gz
