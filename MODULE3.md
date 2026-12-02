@@ -30,6 +30,17 @@ Date: 2026-12-02. Status: `--help` PASS, 10-min screen-off soak **PASS**. Module
 - Battery temp after soak: `282` = **28.2°C** — cool at idle, no thermal concern.
 - Android does NOT kill the shell rpc-server on screen-off. No `stayon` workaround needed.
 
+## Close-out — VERIFIED 2026-12-02
+- `--help` exit code **0** (via `$LASTEXITCODE`).
+- `--version` does NOT exist (`error: unknown argument: --version`). Version
+  matching must use the server log line `Starting RPC server v10.0.2` or the
+  recorded b12887 source build — never `--version`.
+- Server log (`/data/local/tmp/rpc-server.log`) proves it LISTENS:
+  `endpoint: 127.0.0.1:50052`, `transport: TCP`, `local cache: n/a`,
+  `CPU: CPU (7520 MiB, 7520 MiB free)` — that is the server's view of phone RAM;
+  the planner's MemAvailable probes (~4.5GB free) remain the budgeting source.
+  What is still unproven is only an actual RPC request being answered — Gate 1.
+
 ## Git hygiene (done 2026-12-02)
 - `.gitignore` now has `llama-android/` and `llama-android.tar.gz`; `git status --short`
   shows only ` M .gitignore` and `?? README.md`. Binaries never committed.
