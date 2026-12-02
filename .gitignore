@@ -11,3 +11,5 @@ bench/results/
 llama.cpp/
 llama-android/
 llama-android.tar.gz
+.tetherflow-state.json
+logs/
