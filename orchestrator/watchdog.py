@@ -1,49 +1,83 @@
-"""v1 watchdog: REPORTS only, never restarts (auto-restart is Module 7).
-Polls every 2s, 3 consecutive failures -> print TF-ORCH-WARN and exit 1.
-Reads the state file first: if `down` already ran, exits 0 quietly, so it
-never fights a manual stop."""
+"""Watchdog: polls the running stack and REPORTS problems. It never
+restarts anything and never fights a manual `down` (Module 7 owns
+auto-recovery)."""
 
+import json
+import os
+import sys
 import time
 import urllib.request
+from pathlib import Path
 
-from config_loader import load_config
-from orchestrator import adb
-from orchestrator.errors import TFError
-from orchestrator.process_manager import load_state
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config_loader import load_config  # noqa: E402
+from orchestrator import adb, process_manager as pm  # noqa: E402
+from orchestrator.errors import TFError  # noqa: E402
 
 
-def _healthy(config, state):
+def _healthy(port):
     try:
-        with urllib.request.urlopen("http://127.0.0.1:" + str(state["server_port"]) + "/health", timeout=2) as r:
+        with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
             if r.status != 200:
                 return False
+            body = json.loads(r.read().decode("utf-8"))
+            return body.get("status") == "ok"
     except Exception:
         return False
+
+
+def _record_own_pid(state):
+    """Record our PID in the state file so the next `up` can stop a stale
+    watchdog instead of leaving two of us polling. Re-reads the state
+    first so a `down` that landed in between is never overwritten."""
     try:
-        if not adb.pidof(config, "rpc-server"):
+        fresh = pm.load_state()
+        if not fresh or fresh.get("status") != "up":
             return False
-    except TFError:
+        if fresh.get("run_dir") != state.get("run_dir"):
+            return False
+        fresh["watchdog_pid"] = os.getpid()
+        pm.save_state(fresh)
+        return True
+    except Exception:
         return False
-    return True
 
 
 def main():
-    config = load_config()
-    interval = config["transport"]["health_interval_sec"]
+    try:
+        config = load_config()
+    except Exception:
+        return 0
+    state = pm.load_state()
+    if not state or state.get("status") != "up":
+        return 0
+    _record_own_pid(state)
+    server_port = state.get("server_port", config["ports"]["llama_server"])
     fails = 0
     while True:
-        state = load_state()
+        time.sleep(2)
+        state = pm.load_state()
         if not state or state.get("status") != "up":
             return 0
-        if _healthy(config, state):
+        ok = _healthy(server_port)
+        if ok:
+            try:
+                if not adb.rpc_server_running(config):
+                    ok = False
+            except TFError:
+                ok = False
+        if ok:
             fails = 0
         else:
             fails += 1
             if fails >= 3:
-                print("TF-ORCH-WARN: stack unhealthy 3 checks in a row. Run: python tetherflow.py status")
+                print("TF-ORCH-WARN: stack unhealthy after 3 checks "
+                      "(server on :" + str(server_port) + " or phone rpc-server). "
+                      "Run: python tetherflow.py down, then up again.", flush=True)
                 return 1
-        time.sleep(interval)
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

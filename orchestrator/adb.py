@@ -1,82 +1,184 @@
-"""All ADB contact with the phone goes through here. Nothing else in the
-orchestrator runs adb directly, so a phone failure has exactly one place
-to be diagnosed. Mock mode (TETHERFLOW_MOCK=1) fakes every call, so the
-orchestrator can be exercised with no phone attached."""
+"""All ADB contact lives here. Nothing else in the project shells out to adb.
+
+Mock mode: TETHERFLOW_MOCK=1 fakes the phone so the orchestrator logic can
+run without hardware. The mock keeps a little state (forwarded ports, a
+fake rpc-server PID) so a full `up` can run against it; the laptop side
+(llama-server) is still real, so mock runs are laptop-only.
+"""
 
 import os
 import subprocess
+import time
+from pathlib import Path
 
 from .errors import TFError
 
 MOCK = os.environ.get("TETHERFLOW_MOCK") == "1"
 
+# Mock-only state: laptop ports the fake phone forwards.
+_MOCK_FORWARDS = set()
 
-def _adb_exe(config):
-    from config_loader import get_adb_path
-    return str(get_adb_path(config))
+
+def get_adb_path(config):
+    """Resolve the adb exe. Relative paths are tried against the working
+    directory first (old behaviour), then against the repo root."""
+    raw = config["transport"]["adb_path"]
+    p = Path(raw)
+    if p.is_absolute() or p.exists():
+        return p
+    alt = Path(__file__).resolve().parents[1] / raw
+    if alt.exists():
+        return alt
+    return p
 
 
 def _mock(args):
-    joined = " ".join(str(a) for a in args)
+    joined = " ".join(args)
     if joined.startswith("devices"):
         return "List of devices attached\nRZ8N92ZKWHV\tdevice\n"
     if joined.startswith("forward --list"):
+        return "".join(
+            "RZ8N92ZKWHV tcp:" + port + " tcp:50052\n"
+            for port in sorted(_MOCK_FORWARDS)
+        )
+    if joined.startswith("forward --remove"):
+        for part in args:
+            if part.startswith("tcp:"):
+                _MOCK_FORWARDS.discard(part[4:])
+        return ""
+    if joined.startswith("forward "):
+        local = args[1] if len(args) > 1 else ""
+        if local.startswith("tcp:"):
+            _MOCK_FORWARDS.add(local[4:])
         return ""
     if "pidof rpc-server" in joined:
-        return ""
-    if "rpc-server.log" in joined:
-        return "Starting RPC server v10.0.2\n"
+        return "12345"
+    if "test -f" in joined:
+        return "yes"
     if "dumpsys battery" in joined:
-        return "temperature: 282\n"
-    if "meminfo" in joined:
-        return "MemAvailable:       4718592 kB\n"
+        return "  temperature: 282\n"
+    if "grep MemAvailable /proc/meminfo" in joined:
+        return "MemAvailable:    4500000 kB\n"
+    if "grep VmRSS /proc/" in joined and "status" in joined:
+        return "VmRSS:   1173272 kB\n"
+    if "cat /data/local/tmp/rpc-server.log" in joined:
+        return "Starting RPC server v10.0.2\n"
     return ""
 
 
-def run_adb(config, args, timeout=30):
-    """Run one adb command (list form, never shell=True). Returns stdout text."""
+def run_adb(config, args, timeout=15):
+    """Run one adb command. Returns stdout (stripped). Any failure is a
+    TFError with a plain-English fix, never a raw traceback."""
     if MOCK:
         return _mock(args)
-    adb = _adb_exe(config)
-    cmd = [adb] + [str(a) for a in args]
+    exe = get_adb_path(config)
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(
+            [str(exe)] + args, capture_output=True, text=True, timeout=timeout
+        )
     except FileNotFoundError:
-        raise TFError("TF-ADB-001", "adb not found at " + adb + ".",
-                      "Check [transport] adb_path in tetherflow.toml.")
+        raise TFError("TF-ADB-002", "adb not found at " + str(exe) + ".",
+                      "check [transport] adb_path in tetherflow.toml.")
     except subprocess.TimeoutExpired:
-        raise TFError("TF-ADB-002", "adb " + " ".join(args) + " timed out after " + str(timeout) + "s.",
-                      "Unplug/replug the phone and retry.")
+        raise TFError("TF-ADB-004", "adb timed out after " + str(timeout) + "s.",
+                      "check the cable and retry.")
     if out.returncode != 0:
-        raise TFError("TF-ADB-003", "adb " + " ".join(args) + " failed: " + out.stderr.strip(),
-                      "Check the cable, USB Debugging, and tap Allow on the phone.")
-    return out.stdout
-
-
-def devices(config):
-    """[(serial, state), ...] from `adb devices`."""
-    lines = run_adb(config, ["devices"]).strip().splitlines()[1:]
-    found = []
-    for line in lines:
-        parts = line.split()
-        if len(parts) >= 2:
-            found.append((parts[0], parts[1]))
-    return found
+        raise TFError("TF-ADB-003", "adb failed: " + (out.stderr.strip() or "no error text") + ".",
+                      "run .\\platform-tools\\adb.exe devices and check the phone is allowed.")
+    return out.stdout.strip()
 
 
 def device_present(config):
-    return any(state == "device" for _, state in devices(config))
+    out = run_adb(config, ["devices"])
+    for line in out.splitlines()[1:]:
+        if line.strip().endswith("\tdevice"):
+            return True
+    return False
+
+
+def devices(config):
+    out = run_adb(config, ["devices"])
+    found = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            found.append(parts[0])
+    return found
+
+
+def shell(config, command, timeout=15):
+    return run_adb(config, ["shell", command], timeout=timeout)
+
+
+def pidof(config, name):
+    """PID of a process on the phone, or "" when it is not running.
+    The `|| echo` makes the phone shell exit 0 even when nothing
+    matches, so 'not running' is an empty answer, not an error.
+    A real adb failure still raises TFError."""
+    out = shell(config, "pidof " + name + " || echo")
+    return out.strip()
+
+
+def rpc_server_running(config):
+    return pidof(config, "rpc-server")
+
+
+def phone_file_exists(config, path):
+    return shell(config, "test -f " + path + " && echo yes || echo no").strip() == "yes"
+
+
+def phone_temp_c(config):
+    out = shell(config, "dumpsys battery | grep temperature")
+    for line in out.splitlines():
+        if "temperature" in line:
+            try:
+                return int(line.split(":")[1].strip()) / 10.0
+            except (IndexError, ValueError):
+                break
+    raise TFError("TF-ORCH-011", "Could not read the phone temperature.",
+                  "run .\\platform-tools\\adb.exe shell dumpsys battery and check the temperature line.")
+
+
+def phone_free_gb(config):
+    out = shell(config, "grep MemAvailable /proc/meminfo")
+    for line in out.splitlines():
+        if "MemAvailable" in line:
+            try:
+                return int(line.split()[1]) / 1024.0 / 1024.0
+            except (IndexError, ValueError):
+                break
+    raise TFError("TF-ORCH-012", "Could not read the phone free RAM.",
+                  "run .\\platform-tools\\adb.exe shell grep MemAvailable /proc/meminfo.")
+
+
+def phone_rpc_rss_kb(config):
+    """Resident memory of the phone rpc-server (0 when it is not running).
+    This is the self-proof: a running server holding weights shows > 0."""
+    pid = rpc_server_running(config)
+    if not pid:
+        return 0
+    out = shell(config, "grep VmRSS /proc/" + pid + "/status")
+    for line in out.splitlines():
+        if "VmRSS" in line:
+            try:
+                return int(line.split()[1])
+            except (IndexError, ValueError):
+                return 0
+    return 0
+
+
+def rpc_server_log(config):
+    return shell(config, "cat /data/local/tmp/rpc-server.log")
 
 
 def forward_list(config):
-    """[(local, remote), ...] from `adb forward --list`."""
-    out = run_adb(config, ["forward", "--list"]).strip()
-    rows = []
+    out = run_adb(config, ["forward", "--list"])
+    found = []
     for line in out.splitlines():
         parts = line.split()
         if len(parts) >= 3:
-            rows.append((parts[1], parts[2]))
-    return rows
+            found.append((parts[1], parts[2]))
+    return found
 
 
 def forward_add(config, port):
@@ -87,72 +189,15 @@ def forward_remove(config, port):
     run_adb(config, ["forward", "--remove", "tcp:" + str(port)])
 
 
-def shell(config, command, timeout=30):
-    return run_adb(config, ["shell", command], timeout=timeout)
-
-
-def pidof(config, name):
-    """PID of a process on the phone, or "" if it is not running.
-    pidof exits 1 with empty output when nothing matches - that is normal,
-    not an error. A real adb failure (non-empty stderr) still raises."""
-    try:
-        return shell(config, "pidof " + name).strip()
-    except TFError as e:
-        if e.message.rstrip().endswith("failed:"):
-            return ""
-        raise
-
-
-def push(config, local_path, remote_path):
-    run_adb(config, ["push", str(local_path), remote_path], timeout=120)
-
-
-def phone_file_exists(config, remote_path):
-    out = shell(config, "test -f " + remote_path + " && echo yes || echo no").strip()
-    return out == "yes"
-
-
-def phone_temp_c(config):
-    """Battery temperature in Celsius (dumpsys reports tenths of a degree)."""
-    out = shell(config, "dumpsys battery")
-    for line in out.splitlines():
-        if "temperature" in line:
-            return int(line.split(":")[1].strip()) / 10.0
-    raise TFError("TF-ORCH-011", "Could not read phone temperature.",
-                  "Check the phone is connected and awake.")
-
-
-def phone_free_gb(config):
-    out = shell(config, "cat /proc/meminfo")
-    for line in out.splitlines():
-        if line.startswith("MemAvailable"):
-            kb = int(line.split()[1])
-            return kb / 1024.0 / 1024.0
-    raise TFError("TF-ORCH-012", "Could not read phone memory.",
-                  "Check the phone is connected and awake.")
-
-
-def rpc_server_running(config):
-    return pidof(config, "rpc-server")
-
-
-def rpc_server_log(config):
-    return shell(config, "cat /data/local/tmp/rpc-server.log")
-
-
-def start_rpc_server(config, threads=4):
-    """Start rpc-server detached on the phone via start-rpc.sh (which sets
-    LD_LIBRARY_PATH). Returns the new PID."""
-    shell(config, "nohup sh /data/local/tmp/start-rpc.sh -t " + str(threads) +
-          " > /data/local/tmp/rpc-server.log 2>&1 &", timeout=15)
-    pid = ""
-    for _ in range(3):
-        pid = pidof(config, "rpc-server")
-        if pid:
-            break
-        import time
+def start_rpc_server(config):
+    """Start the rpc-server on the phone (detached). Returns its PID.
+    The phone-side script sets LD_LIBRARY_PATH; without it the linker
+    cannot find libggml.so."""
+    shell(config, "nohup /data/local/tmp/start-rpc.sh >/data/local/tmp/rpc-server.log 2>&1 &")
+    for _ in range(5):
         time.sleep(1)
-    if not pid:
-        raise TFError("TF-ORCH-008", "rpc-server did not start on the phone.",
-                      "Read the log: .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
-    return pid
+        pid = rpc_server_running(config)
+        if pid:
+            return pid
+    raise TFError("TF-ORCH-008", "rpc-server did not start on the phone.",
+                  "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")

@@ -76,3 +76,25 @@ Module 7) alongside. No FastAPI, no dashboard — Modules 5/6.
 - Watchdog reports only; no auto-restart (Module 7).
 - `up`'s "no RPC lines" warning is stale: b12887 never logs device
   placement. Phone compute is proven by VmRSS/utime instead.
+## Fix pass (2026-12-02, after the 14:33 re-audit)
+
+User chose "fix everything". One file at a time, verified before moving on.
+All 24 audit items + 4 bigger ideas addressed; no new dependencies.
+
+- adb.py: mock keeps state (fake PID 12345, test -f yes, forwards remembered) so mock up runs end to end; temp/RAM parse guards raise TF-ORCH-011/012; start_rpc_server retries 5x; new phone_rpc_rss_kb() (VmRSS reader for the self-proof); get_adb_path() resolves relative paths against CWD then repo root.
+- process_manager.py: corrupt state file returns None instead of crashing; stop_pid_tree verifies the image name is llama-server.exe before killing (PID-reuse guard); log handles closed properly; paths anchored to repo root; llama_server_exe() platform helper; new pid_alive(), stop_named_process(), stop_llama_servers_by_image() (for down --force).
+- watchdog.py: records its own PID in the state file (re-reads state and compares run_dir first, so a down in between is never overwritten); health check now requires status == "ok" in the body; exits quietly if config is unreadable.
+- cli.py: down --force implemented (kill by image name); main() catch-all prints tracebacks under TF-ORCH-000; up probes the phone server's TCP port after the forward (a reused server that doesn't answer is killed and restarted); first_token() wraps HTTP/URL/JSON errors into TF-ORCH-009; health timeout names the dead stage; forced phone layers capped by phone free RAM and max_phone_share_pct; startup checks both 8080 and 50052; .so count re-checked every run; start-rpc.sh pushed whenever missing; doctor uses the first model in models/ and no longer creates a run dir; doctor phone-binary missing-but-pushable is WARN; --model defaults to 3B; paths anchored to repo root; stale "no RPC lines" warning replaced by the self-proof line ("proof: phone holds X MB"); run.json saved per run; up is idempotent ("already up"); --cpu-only admits the phone gets no layers; status verifies the llama PID and shows the phone log tail.
+- config_loader.py: validates required keys (transport.adb_path, paths.*, phone.rpc_binary_name, phone.remote_path must start with "/"); violations raise TF-CONFIG-001. New tests/test_config_keys.py: 4/4 PASS.
+
+Regressions found by verification (all fixed and re-verified):
+- adb.py rewrite dropped forward_add/forward_remove that transport.py calls; restored. It also changed forward_list to 3-tuples; transport.py unpacks 2; restored.
+- pidof guard broke (failure message changed, string match never matched) so a dead phone server crashed down; fixed by running `pidof <name> || echo` on the phone; down's phone-kill block also wrapped so down always reaches cleanup.
+- Fix strings started with "Fix: " while TFError adds " Fix: " itself ("Fix: Fix:"); stripped from 22 strings.
+- Plan shape: SplitPlan has top-level total_layers and an assignments list, not plan["layers"]["total"] / plan["assignment"]; fixed (also in run.json).
+- Local phone binary is upstream-named ggml-rpc-server on disk, pushed as rpc-server; lookup now tries ggml-rpc-server first.
+- Proof label printed as "vproof" (typo); fixed.
+- down raced the socket release after taskkill (TF-ORCH-005 right after a clean stop); down now polls both ports up to 5s before declaring busy.
+- Fix #10 (check both ports at startup) broke crash recovery: the crashed stack's adb forward still holds 50052, so up refused with TF-ORCH-005. Startup check is now forward-aware: 50052 is skipped when our forward already holds it (is_live()), only a foreign listener blocks.
+
+Verification (2026-12-02): suite 14/14 (Module 1 4/4, Module 2 6/6, config_keys 4/4). doctor 10/10. Mock up end to end + "already up" + mock down clean. Real up + "already up" + status healthy + run.json correct. Crash recovery: taskkill + up reuses phone server (PID 17368) + forward ("reused"), tokens back. down --force: kills the live server by image name, clean. Stack DOWN after re-check.

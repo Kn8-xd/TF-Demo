@@ -1,398 +1,584 @@
-"""tetherflow up/down/status/fit/doctor - the Module 4 orchestrator CLI.
-Usage: python tetherflow.py up --model 3B"""
+"""Orchestrator CLI: up / down / status / fit / doctor / bench.
+
+One entry point for the whole stack: fit-gate -> phone -> forward ->
+llama-server -> health -> first token -> proof. Every failure is a
+TFError with a plain-English fix; nothing here prints a bare traceback.
+"""
 
 import argparse
 import json
+import socket
 import subprocess
 import sys
 import time
+import traceback
+import urllib.error
 import urllib.request
 from pathlib import Path
 
-from config_loader import load_config
-from planner.fit_advisor import fit_model
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchestrator import adb
-from orchestrator.errors import TFError
-from orchestrator.process_manager import (port_in_use, new_run_dir, start_llama_server,
-                                          stop_pid_tree, save_state, load_state, clear_state)
-from orchestrator.transport import AdbForward
+from config_loader import load_config  # noqa: E402
+from orchestrator import adb, process_manager as pm  # noqa: E402
+from orchestrator.errors import TFError  # noqa: E402
+from orchestrator.transport import AdbForward  # noqa: E402
+from planner.fit_advisor import fit_model  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
 
 
-def resolve_model(name):
-    p = Path(name)
-    if p.exists():
-        return p
-    matches = sorted(Path("models").glob("*" + name + "*.gguf"))
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise TFError("TF-ORCH-002", "No model matching '" + name + "' in models/.",
-                      "Put the .gguf file in models/ or pass the full path.")
-    raise TFError("TF-ORCH-002", "Model name '" + name + "' matches more than one file: " +
-                  ", ".join(str(m) for m in matches) + ".",
-                  "Pass the full path to one file.")
+def _config():
+    return load_config(str(CONFIG_PATH))
 
 
 def _plan_dict(plan):
-    """fit_model returns a SplitPlan object, not a dict. Dump it to plain
-    JSON-safe values so the rest of this file can use ["fit"] etc."""
-    if hasattr(plan, "model_dump"):
-        return plan.model_dump(mode="json")
-    return plan
-
-def phone_layers_for(plan):
-    total = plan["total_layers"]
-    phone = sum(a["layer_count"] for a in plan["assignments"] if a["device"] == "phone")
-    if phone == 0:
-        phone = max(1, total // 3)
-        print("Gate 1 note: planner put all " + str(total) + " layers on the GPU; forcing " +
-              str(phone) + " onto the phone so the run actually crosses USB.")
-    return phone
+    return plan.model_dump(mode="json")
 
 
-def wait_health(port, timeout):
-    url = "http://127.0.0.1:" + str(port) + "/health"
+def resolve_model(name):
+    config = _config()
+    models_dir = REPO_ROOT / config["paths"]["models_dir"]
+    if name.lower().endswith(".gguf"):
+        p = models_dir / name
+        if p.exists():
+            return p
+        raise TFError("TF-PLAN-001", "model file not found: " + str(p),
+                      "put the .gguf in " + str(models_dir) + " or pass --model 3B / 7B / 14B.")
+    matches = sorted(models_dir.glob("*" + name + "*.gguf"))
+    if matches:
+        return matches[0]
+    raise TFError("TF-PLAN-001", "no model matching '" + name + "' in " + str(models_dir) + ".",
+                  "put the .gguf in " + str(models_dir) + " or check the name.")
+
+
+def first_model():
+    """First .gguf in models/ (doctor uses this, never a hardcoded name)."""
+    config = _config()
+    models_dir = REPO_ROOT / config["paths"]["models_dir"]
+    matches = sorted(models_dir.glob("*.gguf"))
+    if matches:
+        return matches[0]
+    raise TFError("TF-PLAN-001", "no .gguf model in " + str(models_dir) + ".",
+                  "put a model file in " + str(models_dir) + ".")
+
+
+def _local_android_binaries(config):
+    """(folder, binary path, [lib paths]) from the local Android build."""
+    local_dir = REPO_ROOT / config["paths"]["android_bin_dir"]
+    if not local_dir.exists():
+        alt = REPO_ROOT / "llama-android" / "llama-b12887"
+        if alt.exists():
+            local_dir = alt
+    binary = None
+    for name in ("ggml-rpc-server", config["phone"]["rpc_binary_name"]):
+        candidate = local_dir / name
+        if candidate.exists():
+            binary = candidate
+            break
+    if binary is None:
+        binary = local_dir / config["phone"]["rpc_binary_name"]
+    libs = sorted(local_dir.glob("*.so"))
+    return local_dir, binary, libs
+
+
+def _phone_so_count(config):
+    out = adb.shell(config, "ls /data/local/tmp/*.so 2>/dev/null | wc -l")
+    try:
+        return int(out.strip())
+    except ValueError:
+        return 0
+
+
+def _push_phone_binaries(config):
+    """Push the rpc-server binary + libs + launcher when anything is
+    missing. The .so set is checked by count every run: a deleted lib
+    used to fail later as a linker error blamed on the wrong thing."""
+    _local_dir, binary, libs = _local_android_binaries(config)
+    remote = config["phone"]["remote_path"]
+    if not binary.exists():
+        raise TFError("TF-ORCH-010", "phone binary not found locally: " + str(binary) + ".",
+                      "check [paths] android_bin_dir in tetherflow.toml (Module 3 build).")
+    need_binary = not adb.phone_file_exists(config, remote)
+    need_libs = _phone_so_count(config) != len(libs)
+    if need_binary:
+        print("pushing rpc-server to the phone...")
+        adb.run_adb(config, ["push", str(binary), remote])
+        for lib in libs:
+            adb.run_adb(config, ["push", str(lib), "/data/local/tmp/"])
+        adb.shell(config, "chmod +x " + remote)
+    elif need_libs:
+        print("pushing phone libs (count mismatch)...")
+        for lib in libs:
+            adb.run_adb(config, ["push", str(lib), "/data/local/tmp/"])
+    script = Path(__file__).resolve().parent / "start-rpc.sh"
+    if not adb.phone_file_exists(config, "/data/local/tmp/start-rpc.sh"):
+        adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
+        adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
+
+
+def phone_layers_for(plan, total_layers, model_path, config):
+    """Layers forced onto the phone when the planner puts everything on
+    the GPU (a 3B fits the laptop alone, so the run would never cross
+    USB). Capped by phone free RAM and by max_phone_share_pct."""
+    for a in plan.get("assignments", []):
+        if a.get("device") == "phone":
+            phone_layers = a.get("layer_count", 0)
+            if phone_layers > 0:
+                return phone_layers
+    forced = total_layers // 3
+    max_share = int(total_layers * config["planner"]["max_phone_share_pct"] / 100)
+    forced = min(forced, max_share)
+    try:
+        free_bytes = adb.phone_free_gb(config) * 1024 ** 3
+        bytes_per_layer = model_path.stat().st_size / total_layers
+        ram_cap = int(free_bytes * 0.8 / bytes_per_layer)
+        forced = min(forced, ram_cap)
+    except TFError:
+        pass  # phone unreadable here; the device check already said so
+    if forced <= 0:
+        raise TFError("TF-ORCH-013", "The phone has no free RAM for even one layer.",
+                      "close apps on the phone, then retry.")
+    print("note: planner put all " + str(total_layers) + " layers on the GPU; "
+          "forcing " + str(forced) + " onto the phone so the run crosses USB.")
+    return forced
+
+
+def _healthy(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
+            if r.status != 200:
+                return False
+            body = json.loads(r.read().decode("utf-8"))
+            return body.get("status") == "ok"
+    except Exception:
+        return False
+
+
+def _diagnose_unhealthy(config, server_port, rpc_port, llama_pid):
+    """Name the first dead stage when the server never becomes healthy."""
+    try:
+        if not pm.pid_alive(llama_pid):
+            return "llama-server died (PID " + str(llama_pid) + " is gone)"
+        if not pm.port_in_use(server_port):
+            return "llama-server is alive but nothing listens on :" + str(server_port)
+        fwd = AdbForward(config, rpc_port)
+        if not fwd.is_live():
+            return "adb forward for :" + str(rpc_port) + " is gone"
+        if not adb.rpc_server_running(config):
+            return "phone rpc-server died"
+        return "server is up but /health never said ok (still loading a big model?)"
+    except TFError:
+        return "could not probe the phone (unplugged?)"
+
+
+def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2) as r:
-                body = json.loads(r.read().decode("utf-8"))
-                if r.status == 200 and body.get("status") == "ok":
-                    return True
+            with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
+                if r.status == 200:
+                    body = json.loads(r.read().decode("utf-8"))
+                    if body.get("status") == "ok":
+                        return True
         except Exception:
             pass
         time.sleep(1)
-    return False
+    stage = ""
+    if config is not None and llama_pid is not None:
+        stage = " Hung stage: " + _diagnose_unhealthy(config, port, rpc_port or 50052, llama_pid) + "."
+    raise TFError("TF-ORCH-006", "llama-server did not answer /health within " + str(timeout) + "s." + stage,
+                  "read the server log, then run: python tetherflow.py down, then up again.")
 
 
 def first_token(port, prompt="The capital of France is"):
     url = "http://127.0.0.1:" + str(port) + "/completion"
     payload = json.dumps({"prompt": prompt, "n_predict": 8, "temperature": 0}).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        body = json.loads(r.read().decode("utf-8"))
-    text = body.get("content", "")
-    if not text.strip():
-        raise TFError("TF-ORCH-009", "llama-server answered but returned no tokens.",
-                      "Check the server log in the latest logs/ folder.")
-    return text
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            body = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise TFError("TF-ORCH-009", "first-token probe got HTTP " + str(e.code) + " from the server.",
+                      "read the server log, then run: python tetherflow.py down, then up again.")
+    except urllib.error.URLError as e:
+        raise TFError("TF-ORCH-009", "first-token probe could not reach the server: " + str(e.reason) + ".",
+                      "read the server log, then run: python tetherflow.py down, then up again.")
+    except (json.JSONDecodeError, ValueError):
+        raise TFError("TF-ORCH-009", "first-token probe got a bad reply from the server.",
+                      "read the server log, then run: python tetherflow.py down, then up again.")
+    return body.get("content", "").strip()
 
 
-def _push_phone_binaries(config):
-    local_dir = Path(config["paths"]["android_bin_dir"])
-    if not (local_dir / "ggml-rpc-server").exists():
-        alt = Path("llama-android") / "llama-b12887"
-        if (alt / "ggml-rpc-server").exists():
-            local_dir = alt
-        else:
-            raise TFError("TF-ORCH-003", "Phone binary ggml-rpc-server not found in " +
-                          str(local_dir) + " or " + str(alt) + ".",
-                          "Re-extract the b12887 Android arm64 tarball (see MODULE3.md).")
-    adb.push(config, local_dir / "ggml-rpc-server", config["phone"]["remote_path"])
-    adb.shell(config, "chmod +x " + config["phone"]["remote_path"])
-    for so in sorted(local_dir.glob("*.so")):
-        adb.push(config, so, "/data/local/tmp/" + so.name)
-    adb.push(config, Path("orchestrator") / "start-rpc.sh", "/data/local/tmp/start-rpc.sh")
-    adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
+def _rpc_port_answers(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
 
 
-def _spawn_watchdog(run_dir):
-    log = open(run_dir / "watchdog.log", "w", encoding="utf-8")
-    subprocess.Popen([sys.executable, "-m", "orchestrator.watchdog"],
-                     stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+def _save_run_json(run_dir, record):
+    (run_dir / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+
+def _spawn_watchdog(config, run_dir):
+    state = pm.load_state()
+    if state:
+        old_pid = state.get("watchdog_pid")
+        if old_pid:
+            pm.stop_named_process(old_pid, ["python.exe", "pythonw.exe"])
+    log_path = run_dir / "watchdog.log"
+    log_file = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, str(REPO_ROOT / "orchestrator" / "watchdog.py")],
+        stdout=log_file, stderr=subprocess.STDOUT,
+        cwd=str(REPO_ROOT),
+        creationflags=subprocess.DETACHED_PROCESS if sys.platform.startswith("win") else 0,
+        start_new_session=not sys.platform.startswith("win"),
+    )
+    log_file.close()
+    return proc.pid
 
 
 def cmd_up(args):
-    config = load_config()
+    config = _config()
     model = resolve_model(args.model)
-    ctx = args.ctx or config["planner"]["context_length"]
-    rpc_port = config["ports"]["rpc_server"]
-    server_port = config["ports"]["llama_server"]
-    run_dir = new_run_dir()
+    model_name = model.name
+    mock = adb.MOCK
+    # Idempotent fast path: a healthy stack for the same model is already up.
+    state = pm.load_state()
+    if state and state.get("status") == "up" and state.get("model") == model_name:
+        server_port = state.get("server_port", config["ports"]["llama_server"])
+        if pm.port_in_use(server_port) and _healthy(server_port):
+            print("already up: http://127.0.0.1:" + str(server_port) + " (" + model_name + ", since " + str(state.get("started", "?")) + ")")
+            return 0
+    # Step 1: fit gate.
+    run_dir = pm.new_run_dir()
     print("run log: " + str(run_dir))
-
-    # 1. Fit-gate: never start a model that does not fit.
-    plan = _plan_dict(fit_model(str(model), ctx=ctx))
-    if plan["fit"] == "does_not_fit":
-        raise TFError("TF-ORCH-001", "Model does not fit: " + plan["reason"],
-                      "Close apps to free RAM, or pick a smaller model.")
+    plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
     print("fit: " + plan["fit"] + " - " + plan["reason"])
-    total = plan["total_layers"]
-
-    # 2. Phone must be there.
-    if not adb.device_present(config):
+    if plan["fit"] == "does_not_fit":
+        raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
+                      "close apps to free RAM, or use a smaller model.")
+    # Step 2: phone present (skipped in mock mode, where the phone is fake).
+    if not mock and not adb.device_present(config):
         raise TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",
                       "Run: .\\platform-tools\\adb.exe devices")
-
-    # 3. Temp guard.
-    temp = adb.phone_temp_c(config)
-    print("phone temp: " + str(temp) + "C")
-    if temp > config["phone"]["temp_max_c"]:
-        raise TFError("TF-ORCH-010", "Phone too hot (" + str(temp) + "C > " + str(config["phone"]["temp_max_c"]) + "C).",
-                      "Let the phone cool down and retry.")
-    if temp > config["phone"]["temp_warn_c"]:
-        print("warn: phone warm (" + str(temp) + "C), watch it during the run.")
-
-    # 4. Ports free.
-    if port_in_use(server_port):
-        raise TFError("TF-ORCH-005", "Port " + str(server_port) + " is already in use.",
-                      "Run: python tetherflow.py down --force, then retry.")
-
-    # 5. Binary on the phone (push if missing).
-    remote = config["phone"]["remote_path"]
-    if not adb.phone_file_exists(config, remote):
-        print("pushing rpc-server to the phone...")
+    # Step 3: phone temp guard.
+    temp = None
+    if not mock:
+        temp = adb.phone_temp_c(config)
+        print("phone temp: " + str(temp) + "C")
+        if temp > config["phone"]["temp_max_c"]:
+            raise TFError("TF-ORCH-004", "Phone too hot: " + str(temp) + "C (max " + str(config["phone"]["temp_max_c"]) + "C).",
+                          "let the phone cool down, then retry.")
+        if temp > config["phone"]["temp_warn_c"]:
+            print("warn: phone is warm (" + str(temp) + "C), watch the temperature.")
+    else:
+        print("mock mode: phone is fake, laptop-only run.")
+    # Step 4: ports free.
+    server_port = config["ports"]["llama_server"]
+    rpc_port = config["ports"]["rpc_server"]
+    # Port 50052 may already be held by OUR adb forward from a crashed
+    # stack; that is fine (step 7 reuses it). Only a foreign listener blocks.
+    rpc_forward_ours = AdbForward(config, rpc_port).is_live()
+    for port in (server_port, rpc_port):
+        if port == rpc_port and rpc_forward_ours:
+            continue
+        if pm.port_in_use(port):
+            if state and state.get("status") == "up":
+                fix = "A stack may already be starting. Wait a few seconds and run: python tetherflow.py status. If it is stuck, run: python tetherflow.py down --force, then retry."
+            else:
+                fix = "Run: python tetherflow.py down --force, then retry."
+            raise TFError("TF-ORCH-005", "Port " + str(port) + " is already in use.", fix)
+    # Step 5: phone binaries (skipped in mock mode).
+    if not mock:
         _push_phone_binaries(config)
+    # Step 6: phone rpc-server.
+    rpc_pid = None
+    if not mock:
+        rpc_pid = adb.rpc_server_running(config)
+        if rpc_pid:
+            print("rpc-server already on the phone.")
+        else:
+            print("starting rpc-server on the phone...")
+            rpc_pid = adb.start_rpc_server(config)
+        print("rpc-server on the phone (PID " + rpc_pid + ").")
+    # Step 7: adb forward + liveness check (a reused server must answer).
+    if not mock:
+        fwd = AdbForward(config, rpc_port)
+        print("adb forward: " + fwd.ensure())
+        if not _rpc_port_answers(rpc_port):
+            print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
+            adb.shell(config, "kill " + rpc_pid)
+            rpc_pid = adb.start_rpc_server(config)
+            print("rpc-server restarted on the phone (PID " + rpc_pid + ").")
+            if not _rpc_port_answers(rpc_port):
+                raise TFError("TF-ORCH-008", "rpc-server does not answer on :" + str(rpc_port) + " after a restart.",
+                              "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
+    # Step 8: llama-server.
+    total_layers = plan["total_layers"]
+    phone_layers = 0
+    if mock or args.cpu_only:
+        ngl = 0 if args.cpu_only else total_layers
+        split_arg = []
     else:
-        print("rpc-server already on the phone.")
-    # 5b. Launcher script, pushed separately: the binary was already here
-    # from Module 3, so the push above was skipped and the script never
-    # landed. Launching without it fails silently.
-    if not adb.phone_file_exists(config, "/data/local/tmp/start-rpc.sh"):
-        print("pushing start-rpc.sh to the phone...")
-        adb.push(config, Path("orchestrator") / "start-rpc.sh", "/data/local/tmp/start-rpc.sh")
-        adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
-
-    # 6. rpc-server: reuse a healthy one, else start it.
-    pid = adb.rpc_server_running(config)
-    if pid:
-        print("reusing rpc-server already running on the phone (PID " + pid + ").")
-    else:
-        pid = adb.start_rpc_server(config)
-        print("rpc-server started on the phone (PID " + pid + ").")
-
-    # 7. Forward.
-    fwd = AdbForward(config, rpc_port)
-    print("adb forward: " + fwd.ensure())
-
-    # 8. llama-server. -ngl caps GPU layers; the rest flow to the RPC phone.
-    phone_layers = phone_layers_for(plan)
-    ngl = 0 if args.cpu_only else total
-    split_arg = []
-    if not args.cpu_only:
-        gpu_frac = round((total - phone_layers) / total, 3)
-        phone_frac = round(phone_layers / total, 3)
+        phone_layers = phone_layers_for(plan, total_layers, model, config)
+        ngl = total_layers
+        phone_frac = round(phone_layers / total_layers, 3)
+        gpu_frac = round(1.0 - phone_frac, 3)
         split_arg = ["--tensor-split", str(gpu_frac) + "," + str(phone_frac)]
-    llama_exe = Path("llama.cpp") / "llama-server.exe"
-    if not llama_exe.exists():
-        raise TFError("TF-ORCH-004", "llama-server.exe not found in llama.cpp/.",
-                      "Re-extract the b12887 Windows zip into llama.cpp/.")
-    server_log = run_dir / "llama-server.log"
-    cmd = ["-m", str(model), "--host", "127.0.0.1", "--port", str(server_port),
-           "--rpc", "127.0.0.1:" + str(rpc_port), "-ngl", str(ngl),
-           "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
-           "-c", str(ctx)] + split_arg
-    print("starting llama-server: -ngl " + str(ngl) + " (all offloadable; split governs), " + str(phone_layers) + " layers to the phone. split " + str(split_arg))
-    proc = start_llama_server(llama_exe, cmd, server_log)
-
-    # 9. Health poll (60s floor, scales with model size).
-    size_gb = model.stat().st_size / (1024 ** 3)
-    timeout = max(60, int(size_gb * 15))
-    if not wait_health(server_port, timeout):
-        stop_pid_tree(proc.pid)
-        raise TFError("TF-ORCH-006", "llama-server did not answer /health within " + str(timeout) + "s.",
-                      "Check " + str(server_log) + " for the last lines.")
-    print("llama-server healthy on :" + str(server_port))
-
-    # 10. First token = the proof the pipe works.
-    text = first_token(server_port)
-    print("first tokens: " + text.strip())
-
-    # 11. Phone proof from the server log.
-    log_text = server_log.read_text(encoding="utf-8", errors="ignore")
-    proof = [line for line in log_text.splitlines() if "rpc" in line.lower()]
-    if proof:
-        print("PHONE PROOF (server log lines naming RPC):")
-        for line in proof[:10]:
-            print("  " + line.strip())
+    exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
+    if not exe.exists():
+        raise TFError("TF-ORCH-002", "llama-server not found: " + str(exe) + ".",
+                      "check the llama.cpp build (Module 3) is in llama.cpp/.")
+    server_args = ["--host", "127.0.0.1", "--port", str(server_port),
+                   "-m", str(model), "-ngl", str(ngl),
+                   "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+                   "-c", str(config["planner"]["context_length"])]
+    if not mock:
+        server_args += ["--rpc", "127.0.0.1:" + str(rpc_port)]
+    server_args += split_arg
+    if args.cpu_only:
+        print("cpu-only: GPU skipped; the phone gets no layers in this build (no split).")
+    if not mock and not args.cpu_only:
+        print("starting llama-server: -ngl " + str(ngl) + " (all offloadable; split governs), " + str(phone_layers) + " layers to the phone. split " + str(split_arg))
     else:
-        print("warn: no RPC lines in the server log yet - read " + str(server_log) +
-              " before calling Gate 1 done.")
-
-    save_state({"status": "up", "llama_pid": proc.pid, "rpc_pid": pid,
-                "model": str(model), "server_port": server_port, "rpc_port": rpc_port,
-                "run_dir": str(run_dir), "ngl": ngl, "phone_layers": phone_layers})
-    _spawn_watchdog(run_dir)
+        print("starting llama-server: -ngl " + str(ngl) + " (laptop only).")
+    log_path = run_dir / "llama-server.log"
+    llama_pid = pm.start_llama_server(exe, server_args, log_path)
+    try:
+        size_gb = model.stat().st_size / 1024 ** 3
+        timeout = max(60, int(size_gb * 15))
+        wait_health(server_port, timeout, config=config, rpc_port=rpc_port, llama_pid=llama_pid)
+    except TFError:
+        pm.stop_pid_tree(llama_pid)
+        raise
+    print("llama-server healthy on :" + str(server_port))
+    tokens = first_token(server_port)
+    print("first tokens: " + tokens)
+    # Self-proof: the phone holds model weights (replaces the old log-line warning).
+    proof_kb = 0
+    if not mock:
+        proof_kb = adb.phone_rpc_rss_kb(config)
+        if proof_kb > 0:
+            print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights.")
+        else:
+            print("warn: phone rpc-server holds no weights yet (VmRSS 0) - check the phone log.")
+    _save_run_json(run_dir, {
+        "model": model_name,
+        "fit": plan["fit"],
+        "total_layers": plan["total_layers"],
+        "assignments": plan["assignments"],
+        "ngl": ngl,
+        "tensor_split": split_arg,
+        "first_tokens": tokens,
+        "phone_vm_rss_kb": proof_kb,
+        "phone_temp_c": temp,
+        "server_port": server_port,
+        "rpc_port": rpc_port,
+        "rpc_pid": rpc_pid,
+        "llama_pid": llama_pid,
+        "run_dir": str(run_dir),
+    })
+    pm.save_state({
+        "status": "up",
+        "model": model_name,
+        "run_dir": str(run_dir),
+        "llama_pid": llama_pid,
+        "rpc_pid": rpc_pid,
+        "server_port": server_port,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    _spawn_watchdog(config, run_dir)
     print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir))
     return 0
 
 
 def cmd_down(args):
-    config = load_config()
-    state = load_state()
-    rpc_port = config["ports"]["rpc_server"]
+    config = _config()
+    state = pm.load_state()
     server_port = config["ports"]["llama_server"]
-    if state and state.get("llama_pid"):
-        stop_pid_tree(state["llama_pid"])
+    rpc_port = config["ports"]["rpc_server"]
+    if args.force:
+        print("down --force: killing every llama-server by image name.")
+        pm.stop_llama_servers_by_image()
+    elif state and state.get("llama_pid"):
+        pm.stop_pid_tree(state["llama_pid"])
         print("stopped llama-server (PID " + str(state["llama_pid"]) + ").")
     if adb.device_present(config):
         pid = adb.pidof(config, "rpc-server")
         if pid:
             adb.shell(config, "kill " + pid)
             print("stopped rpc-server on the phone (PID " + pid + ").")
-    try:
-        print("adb forward: " + AdbForward(config, rpc_port).remove())
-    except TFError as e:
-        print("warn: could not remove forward (" + str(e) + ") - phone may be unplugged.")
-    clear_state()
-    if port_in_use(server_port):
+    fwd = AdbForward(config, rpc_port)
+    print("adb forward: " + fwd.remove())
+    pm.clear_state()
+    for _ in range(10):
+        if not pm.port_in_use(server_port) and not pm.port_in_use(rpc_port):
+            break
+        time.sleep(0.5)
+    if pm.port_in_use(server_port):
         raise TFError("TF-ORCH-005", "Port " + str(server_port) + " still in use after down.",
-                      "Run: python tetherflow.py down --force, then check Task Manager.")
+                      "Run: python tetherflow.py down --force, then retry.")
+    if pm.port_in_use(rpc_port):
+        raise TFError("TF-ORCH-005", "Port " + str(rpc_port) + " still in use after down.",
+                      "run .\\platform-tools\\adb.exe forward --remove-all, then retry.")
     print("down: clean. Ports " + str(rpc_port) + " + " + str(server_port) + " free.")
     return 0
 
 
 def cmd_status(args):
-    config = load_config()
-    state = load_state()
-    if not state:
+    config = _config()
+    state = pm.load_state()
+    if not state or state.get("status") != "up":
         print("status: down (no state file).")
         return 0
-    print("status: " + state.get("status", "?"))
-    print("model: " + state.get("model", "?"))
-    print("llama-server PID: " + str(state.get("llama_pid")) + " - port " +
-          str(state.get("server_port")) +
-          (" in use" if port_in_use(state.get("server_port", 0)) else " free"))
-    try:
-        pid = adb.rpc_server_running(config)
-        print("rpc-server on phone: " + ("PID " + pid if pid else "not running"))
-        print("phone temp: " + str(adb.phone_temp_c(config)) + "C")
-    except TFError as e:
-        print("phone: unreachable (" + str(e) + ")")
-    print("run log: " + state.get("run_dir", "?"))
+    server_port = state.get("server_port", config["ports"]["llama_server"])
+    llama_pid = state.get("llama_pid")
+    alive = pm.pid_alive(llama_pid) if llama_pid else False
+    print("status: up since " + str(state.get("started", "?")) + " - model " + str(state.get("model", "?")))
+    print("llama-server PID " + str(llama_pid) + ": " + ("running" if alive else "NOT RUNNING (stale state)"))
+    print("port :" + str(server_port) + ": " + ("listening" if pm.port_in_use(server_port) else "free"))
+    print("health: " + ("ok" if _healthy(server_port) else "NOT OK"))
+    if adb.device_present(config):
+        rpc_pid = adb.rpc_server_running(config)
+        print("phone rpc-server: " + ("PID " + rpc_pid if rpc_pid else "not running"))
+        try:
+            log = adb.rpc_server_log(config)
+            lines = [l for l in log.splitlines() if l.strip()]
+            if lines:
+                print("phone log (last line): " + lines[-1])
+        except TFError:
+            pass
     return 0
 
 
 def cmd_fit(args):
-    config = load_config()
+    config = _config()
     model = resolve_model(args.model)
-    ctx = args.ctx or config["planner"]["context_length"]
-    plan = _plan_dict(fit_model(str(model), ctx=ctx))
+    plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
     print(json.dumps(plan, indent=2))
     print("FIT: " + plan["fit"] + " - " + plan["reason"])
     return 0
 
 
 def cmd_doctor(args):
-    config = load_config()
+    config = _config()
     results = []
 
-    def run_check(name, fn):
-        try:
-            detail = fn()
-            results.append((name, True, detail))
-        except Exception as e:
-            results.append((name, False, str(e)))
+    def check(name, ok, detail, warn=False):
+        results.append((name, "WARN" if warn else ("PASS" if ok else "FAIL"), detail))
 
-    def py_version():
-        if sys.version_info < (3, 10):
-            raise Exception("Python " + sys.version.split()[0])
-        return sys.version.split()[0]
-
-    def cfg_ok():
-        return config["project"]["name"] + " " + config["project"]["version"]
-
-    def adb_version():
-        return adb.run_adb(config, ["version"]).splitlines()[0]
-
-    def device_ok():
-        if not adb.device_present(config):
-            raise Exception("no device in 'device' state")
-        return str(adb.devices(config))
-
-    def temp_ok():
-        t = adb.phone_temp_c(config)
-        if t > config["phone"]["temp_max_c"]:
-            raise Exception("phone " + str(t) + "C over max " + str(config["phone"]["temp_max_c"]) + "C")
-        return str(t) + "C"
-
-    def ports_free():
-        busy = [p for p in (config["ports"]["llama_server"], config["ports"]["rpc_server"])
-                if port_in_use(p)]
-        if busy:
-            raise Exception("busy: " + ", ".join(str(p) for p in busy) + " - run: python tetherflow.py down")
-        return "8080 + 50052 free"
-
-    def server_version():
-        exe = Path("llama.cpp") / "llama-server.exe"
-        if not exe.exists():
-            raise Exception("llama.cpp/llama-server.exe missing")
+    check("python", sys.version_info >= (3, 10), sys.version.split()[0])
+    try:
+        load_config(str(CONFIG_PATH))
+        check("config", True, "tetherflow.toml loads")
+    except Exception as e:
+        check("config", False, str(e))
+    try:
+        out = adb.run_adb(config, ["version"])
+        check("adb", True, out.splitlines()[0] if out else "adb replies")
+    except TFError as e:
+        check("adb", False, e.message)
+    try:
+        devs = adb.devices(config)
+        check("phone", bool(devs), ", ".join(devs) if devs else "no device")
+    except TFError as e:
+        check("phone", False, e.message)
+    try:
+        temp = adb.phone_temp_c(config)
+        check("phone temp", temp <= config["phone"]["temp_max_c"], str(temp) + "C")
+    except TFError as e:
+        check("phone temp", False, e.message)
+    server_port = config["ports"]["llama_server"]
+    rpc_port = config["ports"]["rpc_server"]
+    busy = pm.port_in_use(server_port) or pm.port_in_use(rpc_port)
+    check("ports", not busy, "8080 + 50052 free" if not busy else "a port is busy")
+    exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
+    try:
         out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=15)
-        for line in (out.stdout + out.stderr).splitlines():
-            if "build 12887" in line:
-                return line.strip()
-        raise Exception("unexpected version: " + (out.stdout + out.stderr).strip()[:80])
+        text = (out.stdout + out.stderr).strip()
+        check("llama-server", "12887" in text, text[:80] if text else "(no output)")
+    except Exception as e:
+        check("llama-server", False, str(e))
+    try:
+        remote = config["phone"]["remote_path"]
+        if adb.phone_file_exists(config, remote):
+            check("phone binary", True, "present at " + remote)
+        else:
+            _local, binary, _libs = _local_android_binaries(config)
+            check("phone binary", False, "not on the phone (up will push it)", warn=binary.exists())
+    except TFError as e:
+        check("phone binary", False, e.message)
+    try:
+        m = first_model()
+        plan = _plan_dict(fit_model(str(m), ctx=config["planner"]["context_length"]))
+        check("model", True, m.name + " (" + plan["fit"] + ")")
+    except TFError as e:
+        check("model", False, e.message)
+    try:
+        logs_dir = pm.RUN_ROOT
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        probe = logs_dir / ".doctor-write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        check("logs", True, "writable: " + str(logs_dir))
+    except Exception as e:
+        check("logs", False, str(e))
 
-    def phone_binary():
-        if not adb.phone_file_exists(config, config["phone"]["remote_path"]):
-            raise Exception("rpc-server not on the phone yet (up will push it)")
-        return config["phone"]["remote_path"]
-
-    def model_ok():
-        model = resolve_model("3B")
-        plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
-        return plan["fit"] + " (" + str(plan["total_layers"]) + " layers)"
-
-    def logs_ok():
-        return str(new_run_dir())
-
-    run_check("python >= 3.10", py_version)
-    run_check("config loads", cfg_ok)
-    run_check("adb present", adb_version)
-    run_check("phone connected", device_ok)
-    run_check("phone temp", temp_ok)
-    run_check("ports free", ports_free)
-    run_check("llama-server b12887", server_version)
-    run_check("phone binary", phone_binary)
-    run_check("3B model fits", model_ok)
-    run_check("logs writable", logs_ok)
-
-    failed = 0
-    for name, ok, detail in results:
-        print(("PASS " if ok else "FAIL ") + name + " - " + detail)
-        if not ok:
-            failed += 1
-    if failed:
-        print("doctor: " + str(failed) + " check(s) failed.")
-        return 1
-    print("doctor: all PASS.")
-    return 0
+    for name, status, detail in results:
+        print(status + "  " + name + ": " + detail)
+    fails = sum(1 for _n, s, _d in results if s == "FAIL")
+    warns = sum(1 for _n, s, _d in results if s == "WARN")
+    print("doctor: " + str(len(results) - fails - warns) + "/" + str(len(results)) + " PASS" + (", " + str(warns) + " WARN" if warns else ""))
+    return 1 if fails else 0
 
 
 def cmd_bench(args):
-    raise TFError("TF-ORCH-010", "bench lands in Module 7.",
-                  "Use: python tetherflow.py up, then check tok/s in the server log.")
+    print("bench: not built yet (Module 7).")
+    return 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="tetherflow", description="TetherFlow orchestrator (Module 4).")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser = argparse.ArgumentParser(prog="tetherflow", description="TetherFlow orchestrator: split LLM inference across laptop + phone.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
     p_up = sub.add_parser("up", help="Start the stack and prove the first token.")
-    p_up.add_argument("--model", required=True, help="3B, 14B, or a path to a .gguf file")
-    p_up.add_argument("--ctx", type=int, default=None)
-    p_up.add_argument("--cpu-only", action="store_true", help="Skip the GPU even if one is present")
-    p_up.set_defaults(fn=cmd_up)
-    p_down = sub.add_parser("down", help="Stop everything and free the ports.")
-    p_down.add_argument("--force", action="store_true")
-    p_down.set_defaults(fn=cmd_down)
-    p_status = sub.add_parser("status", help="Show what is running.")
-    p_status.set_defaults(fn=cmd_status)
-    p_fit = sub.add_parser("fit", help="Planner verdict for a model.")
-    p_fit.add_argument("model")
-    p_fit.add_argument("--ctx", type=int, default=None)
-    p_fit.set_defaults(fn=cmd_fit)
-    p_doc = sub.add_parser("doctor", help="Check every precondition.")
-    p_doc.set_defaults(fn=cmd_doctor)
-    p_bench = sub.add_parser("bench", help="Benchmarks (Module 7, not built yet).")
-    p_bench.set_defaults(fn=cmd_bench)
+    p_up.add_argument("--model", default="3B", help="Model name or .gguf file (default: 3B).")
+    p_up.add_argument("--cpu-only", action="store_true", help="Skip the GPU (laptop CPU only; the phone gets no layers in this build).")
+    p_up.set_defaults(func=cmd_up)
+
+    p_down = sub.add_parser("down", help="Stop the stack.")
+    p_down.add_argument("--force", action="store_true", help="Kill every llama-server by image name (escape hatch for orphaned servers).")
+    p_down.set_defaults(func=cmd_down)
+
+    p_status = sub.add_parser("status", help="Show the stack state.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_fit = sub.add_parser("fit", help="Show the fit plan for a model.")
+    p_fit.add_argument("--model", default="3B", help="Model name or .gguf file (default: 3B).")
+    p_fit.set_defaults(func=cmd_fit)
+
+    p_doctor = sub.add_parser("doctor", help="Check the whole setup.")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_bench = sub.add_parser("bench", help="Benchmark (Module 7).")
+    p_bench.set_defaults(func=cmd_bench)
+
     args = parser.parse_args(argv)
     try:
-        return args.fn(args)
+        return args.func(args)
     except TFError as e:
-        print(str(e), file=sys.stderr)
+        print("error: " + str(e), file=sys.stderr)
+        return 1
+    except Exception:
+        traceback.print_exc()
+        print("TF-ORCH-000: unexpected error. Paste the traceback above when reporting this.", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

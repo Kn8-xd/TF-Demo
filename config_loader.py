@@ -19,6 +19,19 @@ def load_config(path="tetherflow.toml"):
         raise ValueError("TF-CONFIG-001: context_length must be > 0. Fix: edit tetherflow.toml [planner].")
     if data["phone"]["temp_warn_c"] >= data["phone"]["temp_max_c"]:
         raise ValueError("TF-CONFIG-001: temp_warn_c must be < temp_max_c. Fix: edit tetherflow.toml [phone].")
+    # Validate required string keys (a typo here used to be a bare KeyError).
+    def _need(section, key):
+        value = data.get(section, {}).get(key)
+        if not (isinstance(value, str) and value.strip() != ""):
+            raise ValueError(f"TF-CONFIG-001: [{section}] {key} is missing or empty. Fix: edit tetherflow.toml [{section}].")
+        return value
+    _need("transport", "adb_path")
+    for key in ("models_dir", "android_bin_dir", "results_dir", "log_file"):
+        _need("paths", key)
+    _need("phone", "rpc_binary_name")
+    remote = _need("phone", "remote_path")
+    if not remote.startswith("/"):
+        raise ValueError("TF-CONFIG-001: [phone] remote_path must start with '/'. Fix: edit tetherflow.toml [phone].")
     return data
 
 def get_adb_path(config):
