@@ -76,7 +76,7 @@ Exit: `tetherflow fit` on 3 test models returns correct verdicts (7B fits laptop
 
 ### Module 3 â€” Phone rpc-server
 Order: A. Prebuilt Android arm64 binary first (official llama.cpp release, same build as laptop). Download, unzip, `adb push` to `/data/local/tmp/rpc-server`, `chmod 755`, run. B. Termux fallback only if A fails (F-Droid Termux, not Play Store). C. NDK cross-compile last resort only, timeboxed to one attempt, pin NDK + API 24 + ABI arm64-v8a, short path `C:\tetherflow\llama.cpp`.
-Start with memory cap `-m` (phone usable minus headroom) and cache `-c`. Keep phone charging, uncased, wake-locked, battery-opt exempt. Verify ABI, Android 12, temp via `adb shell` health check.
+Memory cap: the rpc-server binary has NO `-m` flag (checked 2026-12-02 — `--help` lists only -h/-t/-d/-H/-p/-c). The phone share is capped by the planner (`max_phone_share_pct` 50) instead, not by a server flag. Cache `-c` exists but what it caches is unproven — do not enable it until checked. Keep phone charging, uncased, wake-locked, battery-opt exempt. Verify ABI, Android 12, temp via `adb shell` health check.
 Loopholes: version mismatch laptop vs phone (pin one commit, orchestrator refuses mismatch), wrong push location (/sdcard noexec), build path >260 chars, heat throttling (log temp/min, reduce share >45C, stop >50C), LMK kill (headroom + watchdog).
 Exit: `adb shell /data/local/tmp/rpc-server --help` prints help, binary runs on M51, survives 10-min screen-off soak.
 

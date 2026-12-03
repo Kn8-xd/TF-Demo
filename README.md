@@ -22,7 +22,7 @@ A 14B model needs ~8.5 GB of RAM, more than most student laptops can spare. Teth
 ## Installation
 
 ```powershell
-git clone https://github.com/<org>/tetherflow.git
+git clone https://github.com/Kn8-xd/TetherFlow.git
 cd tetherflow
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1

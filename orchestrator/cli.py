@@ -112,9 +112,10 @@ def _push_phone_binaries(config):
         for lib in libs:
             adb.run_adb(config, ["push", str(lib), "/data/local/tmp/"])
     script = Path(__file__).resolve().parent / "start-rpc.sh"
-    if not adb.phone_file_exists(config, "/data/local/tmp/start-rpc.sh"):
-        adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
-        adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
+    # Always re-push: the script is ~200 bytes, and push-if-missing left a
+    # stale copy on the phone after local edits (audit fix, 2026-12-03).
+    adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
+    adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
 
 
 def phone_layers_for(plan, total_layers, model_path, config):
@@ -262,6 +263,36 @@ def cmd_up(args):
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
+
+    # Step 1.5: cross-check the planner with llama-fit-params (M4.25).
+    # Warn-only: the planner stays authoritative. Skipped in mock mode.
+    if not mock:
+        try:
+            import re, subprocess
+            fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
+            gpu_layers = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", []) if a.get("compute") == "gpu")
+            fit_out = subprocess.run([str(fit_exe), "-m", str(model), "-c", str(config["planner"]["context_length"]), "-ngl", str(gpu_layers), "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit", "off", "--fit-print", "on"], capture_output=True, text=True, timeout=120).stdout
+            fit_rows = {}
+            for fit_line in fit_out.splitlines():
+                fit_m = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", fit_line.strip())
+                if fit_m:
+                    fit_rows[fit_m.group(1)] = [int(x) for x in fit_m.groups()[1:]]
+            if fit_rows:
+                tool_ctx = sum(v[1] for v in fit_rows.values())
+                plan_ctx = float(plan.get("context_gb", 0)) * 1024
+                tool_gpu = fit_rows.get("CUDA0", [0, 0, 0])[0]
+                plan_gpu = sum(float(a.get("est_ram_gb", 0)) * 1024 for a in plan.get("assignments", []) if a.get("compute") == "gpu")
+                warns = []
+                if plan_ctx > 0 and abs(tool_ctx - plan_ctx) / plan_ctx > 0.5:
+                    warns.append("KV " + str(round(plan_ctx)) + " vs " + str(tool_ctx) + " MiB")
+                if plan_gpu > 0 and abs(tool_gpu - plan_gpu) / plan_gpu > 0.25:
+                    warns.append("GPU " + str(round(plan_gpu)) + " vs " + str(tool_gpu) + " MiB")
+                if warns:
+                    print("warn: fit-params disagrees with the planner (" + "; ".join(warns) + ") - planner wins, continuing.")
+                else:
+                    print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB)")
+        except Exception:
+            pass
     # Step 2: phone present (skipped in mock mode, where the phone is fake).
     if not mock and not adb.device_present(config):
         raise TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",

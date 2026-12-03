@@ -23,6 +23,11 @@ def llama_server_exe():
     return "llama-server.exe" if sys.platform.startswith("win") else "llama-server"
 
 
+def fit_params_exe():
+    """llama-fit-params binary name for this OS."""
+    return "llama-fit-params.exe" if sys.platform.startswith("win") else "llama-fit-params"
+
+
 def port_in_use(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:

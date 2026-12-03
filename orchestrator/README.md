@@ -1,0 +1,58 @@
+# orchestrator/
+
+The CLI that brings the stack up and down. One command starts the phone
+server, the USB forward, and llama-server — and proves the phone did work.
+
+## Public interface
+
+```powershell
+python tetherflow.py up [--model 3B] [--cpu-only] [--tensor-split 0.333,0.667]
+python tetherflow.py down [--force]
+python tetherflow.py status
+python tetherflow.py fit [--model 3B]
+python tetherflow.py doctor
+```
+
+- `up` — fit-gate (refuses `does_not_fit`) → device + temp guard → push
+  binary/libs if missing → start or reuse the phone rpc-server → `adb
+  forward` → llama-server with `--rpc`, `-ngl`, `--tensor-split`, Q8 KV
+  flags → `/health` poll → first-token probe → self-proof line (phone
+  VmRSS) → `run.json` + watchdog. Idempotent: a healthy stack for the
+  same model prints "already up".
+- `down` — stops llama-server, the phone rpc-server, and the forward;
+  verifies both ports are free. `--force` kills by image name.
+- `status` — PIDs, ports, health, phone rpc-server PID + last log line.
+- `fit` — the planner verdict for a model (thin wrapper over Module 2).
+- `doctor` — 10 checks (Python, config, adb, phone, temp, ports,
+  llama-server version, phone binary, model, logs).
+- `bench` — stub for Module 7, not wired yet.
+
+## Files
+
+- `cli.py` — the commands above.
+- `adb.py` — every ADB call. Mock mode (`TETHERFLOW_MOCK=1`) fakes the
+  phone so the logic runs with no hardware.
+- `transport.py` — `AdbForward`: `ensure()` / `is_live()` / `remove()`.
+- `process_manager.py` — PID state file (`.tetherflow-state.json`),
+  `taskkill /T`, per-run log dirs (`logs/YYYYMMDD-HHMMSS/`).
+- `watchdog.py` — polls `/health` every 2 s; 3 fails → reports and exits
+  (it never restarts anything — that is Module 7).
+- `errors.py` — `TFError`, every error a `TF-ORCH-NNN` code + fix.
+- `start-rpc.sh` — phone-side launcher: sets `LD_LIBRARY_PATH` and
+  starts rpc-server (arguments pass through).
+
+## How to test in mock
+
+```powershell
+$env:TETHERFLOW_MOCK = "1"
+python tetherflow.py up --model 3B
+python tetherflow.py down
+```
+
+## How to swap
+
+- A different transport: replace `transport.py` (`AdbForward`) — the
+  rest of the orchestrator only calls `ensure()` / `is_live()` /
+  `remove()`.
+- A different device bridge: replace `adb.py` — `cli.py` only calls its
+  small public surface.

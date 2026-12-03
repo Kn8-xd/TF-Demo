@@ -27,7 +27,7 @@ def get_mock_devices():
         free_ram_gb=4.57,
         usable_ram_gb=3.57,
         cpu="Snapdragon 730G",
-        cpu_cores=8,
+        cpu_cores=6,
         temperature_c=32.0,
         battery_pct=85,
         charging=True,

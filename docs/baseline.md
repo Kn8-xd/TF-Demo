@@ -20,4 +20,4 @@ Opera ate ~6GB (3.1GB free). Zen is ~1.1GB (11.1GB free).
 Always record browser + Available together.
 
 ## Target
-24B Q4, ctx 2048 + Q8 KV. Fallbacks: 32B Q3, then 14B Q4.
+14B Q4, ctx 2048 + Q8 KV. Fallbacks: 24B Q4, then 32B Q3.
