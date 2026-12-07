@@ -243,7 +243,13 @@ def _spawn_watchdog(config, run_dir):
     return proc.pid
 
 
-def cmd_up(args):
+def do_up(args):
+    """Start the stack and prove the first token. Returns a dict for the
+    backend / API (the CLI wrapper cmd_up prints the same lines and
+    returns the exit code). Prints progress as it goes — the exact lines
+    the old cmd_up printed, in the same order — so the CLI output is
+    unchanged. Raises TFError on failure, exactly as before.
+    """
     config = _config()
     model = resolve_model(args.model)
     model_name = model.name
@@ -254,7 +260,8 @@ def cmd_up(args):
         server_port = state.get("server_port", config["ports"]["llama_server"])
         if pm.port_in_use(server_port) and _healthy(server_port):
             print("already up: http://127.0.0.1:" + str(server_port) + " (" + model_name + ", since " + str(state.get("started", "?")) + ")")
-            return 0
+            return {"status": "already_up", "model": model_name, "server_port": server_port,
+                    "started": state.get("started"), "url": "http://127.0.0.1:" + str(server_port)}
     # Step 1: fit gate.
     run_dir = pm.new_run_dir()
     print("run log: " + str(run_dir))
@@ -444,10 +451,28 @@ def cmd_up(args):
     })
     _spawn_watchdog(config, run_dir)
     print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir))
+    return {"status": "ready", "model": model_name, "fit": plan["fit"],
+            "total_layers": plan["total_layers"], "assignments": plan["assignments"],
+            "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
+            "phone_vm_rss_kb": proof_kb, "phone_temp_c": temp,
+            "server_port": server_port, "rpc_port": rpc_port,
+            "rpc_pid": rpc_pid, "llama_pid": llama_pid,
+            "run_dir": str(run_dir), "url": "http://127.0.0.1:" + str(server_port)}
+
+
+def cmd_up(args):
+    """CLI wrapper: run do_up, return the exit code (0 on success).
+    TFError propagates to main(), which prints it and returns 1 — unchanged.
+    """
+    do_up(args)
     return 0
 
 
-def cmd_down(args):
+def do_down(args):
+    """Stop the stack. Returns a dict for the backend / API; the CLI
+    wrapper cmd_down returns the exit code. Prints as before, raises
+    TFError as before.
+    """
     config = _config()
     state = pm.load_state()
     server_port = config["ports"]["llama_server"]
@@ -477,22 +502,34 @@ def cmd_down(args):
         raise TFError("TF-ORCH-005", "Port " + str(rpc_port) + " still in use after down.",
                       "run .\\platform-tools\\adb.exe forward --remove-all, then retry.")
     print("down: clean. Ports " + str(rpc_port) + " + " + str(server_port) + " free.")
+    return {"status": "down", "server_port": server_port, "rpc_port": rpc_port}
+
+
+def cmd_down(args):
+    """CLI wrapper: run do_down, return the exit code (0 on success)."""
+    do_down(args)
     return 0
 
 
-def cmd_status(args):
+def do_status(args):
+    """Show the stack state. Returns a dict for the backend / API; the CLI
+    wrapper cmd_status returns the exit code. Prints as before."""
     config = _config()
     state = pm.load_state()
     if not state or state.get("status") != "up":
         print("status: down (no state file).")
-        return 0
+        return {"status": "down", "reason": "no state file"}
     server_port = state.get("server_port", config["ports"]["llama_server"])
     llama_pid = state.get("llama_pid")
     alive = pm.pid_alive(llama_pid) if llama_pid else False
+    port_listening = pm.port_in_use(server_port)
+    health_ok = _healthy(server_port)
     print("status: up since " + str(state.get("started", "?")) + " - model " + str(state.get("model", "?")))
     print("llama-server PID " + str(llama_pid) + ": " + ("running" if alive else "NOT RUNNING (stale state)"))
-    print("port :" + str(server_port) + ": " + ("listening" if pm.port_in_use(server_port) else "free"))
-    print("health: " + ("ok" if _healthy(server_port) else "NOT OK"))
+    print("port :" + str(server_port) + ": " + ("listening" if port_listening else "free"))
+    print("health: " + ("ok" if health_ok else "NOT OK"))
+    rpc_pid = None
+    phone_log_last = None
     if adb.device_present(config):
         rpc_pid = adb.rpc_server_running(config)
         print("phone rpc-server: " + ("PID " + rpc_pid if rpc_pid else "not running"))
@@ -500,22 +537,44 @@ def cmd_status(args):
             log = adb.rpc_server_log(config)
             lines = [l for l in log.splitlines() if l.strip()]
             if lines:
+                phone_log_last = lines[-1]
                 print("phone log (last line): " + lines[-1])
         except TFError:
             pass
+    return {"status": "up", "model": state.get("model"), "started": state.get("started"),
+            "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
+            "port_listening": port_listening, "health_ok": health_ok,
+            "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last}
+
+
+def cmd_status(args):
+    """CLI wrapper: run do_status, return the exit code (0)."""
+    do_status(args)
     return 0
 
 
-def cmd_fit(args):
+def do_fit(args):
+    """Show the fit plan for a model. Returns the SplitPlan dict (for the
+    backend / API); the CLI wrapper cmd_fit returns the exit code.
+    Prints the plan JSON + the FIT line, as before."""
     config = _config()
     model = resolve_model(args.model)
     plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
     print(json.dumps(plan, indent=2))
     print("FIT: " + plan["fit"] + " - " + plan["reason"])
+    return plan
+
+
+def cmd_fit(args):
+    """CLI wrapper: run do_fit, return the exit code (0)."""
+    do_fit(args)
     return 0
 
 
-def cmd_doctor(args):
+def do_doctor(args):
+    """Check the whole setup. Returns a dict for the backend / API; the CLI
+    wrapper cmd_doctor returns the exit code (1 if any check FAILs, else 0).
+    Prints as before."""
     config = _config()
     results = []
 
@@ -584,7 +643,15 @@ def cmd_doctor(args):
     fails = sum(1 for _n, s, _d in results if s == "FAIL")
     warns = sum(1 for _n, s, _d in results if s == "WARN")
     print("doctor: " + str(len(results) - fails - warns) + "/" + str(len(results)) + " PASS" + (", " + str(warns) + " WARN" if warns else ""))
-    return 1 if fails else 0
+    return {"checks": [{"name": n, "status": s, "detail": d} for n, s, d in results],
+            "passed": len(results) - fails - warns, "failed": fails, "warned": warns,
+            "total": len(results)}
+
+
+def cmd_doctor(args):
+    """CLI wrapper: run do_doctor, return 1 if any check FAILs, else 0."""
+    result = do_doctor(args)
+    return 1 if result["failed"] else 0
 
 
 def cmd_bench(args):
