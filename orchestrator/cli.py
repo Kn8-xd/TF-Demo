@@ -642,7 +642,11 @@ def do_status(args):
     return {"status": "up", "model": state.get("model"), "started": state.get("started"),
             "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
             "port_listening": port_listening, "health_ok": health_ok,
-            "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last}
+            "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last,
+            # P1-1c: telemetry needs run_dir to find run.json. The state file
+            # has it, but do_status never passed it through, so telemetry's
+            # run_dir was always None and it always fell back to do_fit.
+            "run_dir": state.get("run_dir")}
 
 
 def cmd_status(args):
