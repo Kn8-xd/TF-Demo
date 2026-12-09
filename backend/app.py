@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -20,7 +20,7 @@ from orchestrator.cli import do_doctor, do_down, do_status, resolve_model
 from orchestrator.errors import TFError
 from planner.device_probe import probe_laptop, probe_phone
 from planner.fit_advisor import fit_model
-from backend import jobs, telemetry
+from backend import chat, jobs, telemetry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
@@ -54,7 +54,9 @@ def _call_quiet(fn, *args):
 def _tf_error_response(e):
     """Map a TFError to (status_code, error dict)."""
     code = e.code or "TF-API-000"
-    if code == "TF-PLAN-001":
+    if code in ("TF-API-001", "TF-API-005"):
+        status = 503
+    elif code == "TF-PLAN-001":
         status = 404
     elif code == "TF-PLAN-003":
         status = 422
@@ -74,6 +76,12 @@ class StartRequest(BaseModel):
     model: str = "3B"
     cpu_only: bool = False
     tensor_split: str | None = None
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1)
+    max_tokens: int = 256
+    temperature: float = 0.7
 
 
 def _fit_plan(model_name, ctx):
@@ -150,6 +158,15 @@ def api_start(req: StartRequest):
 def api_stop():
     try:
         return _call_quiet(do_down, argparse.Namespace(force=False))
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/chat")
+def api_chat(req: ChatRequest):
+    try:
+        return chat.chat_reply(req.message, req.max_tokens, req.temperature)
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
