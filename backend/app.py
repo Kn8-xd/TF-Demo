@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import io
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -61,7 +62,7 @@ def _tf_error_response(e):
         status = 503
     elif code == "TF-PLAN-001":
         status = 404
-    elif code == "TF-PLAN-003":
+    elif code in ("TF-PLAN-003", "TF-CONFIG-004"):
         status = 422
     elif code.startswith("TF-ADB"):
         status = 503
@@ -91,10 +92,27 @@ class FreeRamRequest(BaseModel):
     dry_run: bool = True
 
 
+def _plain_to_tferror(e):
+    """Convert a plain ValueError/FileNotFoundError from the planner into a
+    TFError, reading the TF-XXX-NNN code out of the message. Lets the
+    callers return a clean status instead of a 500 with a traceback."""
+    m = re.search(r"TF-[A-Z]+-\d+", str(e))
+    code = m.group(0) if m else "TF-API-000"
+    return TFError(code, str(e), "Check the model file and context, then retry.")
+
+
 def _fit_plan(model_name, ctx):
     """Resolve a model name + ctx to a SplitPlan dict. Raises TFError."""
-    path = resolve_model(model_name)
-    plan = fit_model(str(path), ctx=ctx)
+    try:
+        path = resolve_model(model_name)
+        plan = fit_model(str(path), ctx=ctx)
+    except TFError:
+        raise
+    except (ValueError, FileNotFoundError) as e:
+        # P0-6: the planner raises plain ValueError/FileNotFoundError for a
+        # bad ctx (TF-CONFIG-004), a corrupt GGUF (TF-PLAN-002/003) and a
+        # missing file. Convert so the API returns a clean status, not 500.
+        raise _plain_to_tferror(e)
     return plan.model_dump(mode="json")
 
 

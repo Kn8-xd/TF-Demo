@@ -7,6 +7,7 @@ TFError with a plain-English fix; nothing here prints a bare traceback.
 
 import argparse
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -612,8 +613,18 @@ def do_fit(args):
     backend / API); the CLI wrapper cmd_fit returns the exit code.
     Prints the plan JSON + the FIT line, as before."""
     config = _config()
-    model = resolve_model(args.model)
-    plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
+    try:
+        model = resolve_model(args.model)
+        plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
+    except TFError:
+        raise
+    except (ValueError, FileNotFoundError) as e:
+        # P0-6: the planner raises plain ValueError/FileNotFoundError for a
+        # bad ctx (TF-CONFIG-004) or a corrupt GGUF (TF-PLAN-002/003).
+        # Convert to TFError so the CLI prints a clean error, not a traceback.
+        m = re.search(r"TF-[A-Z]+-\d+", str(e))
+        code = m.group(0) if m else "TF-API-000"
+        raise TFError(code, str(e), "Check the model file and context, then retry.")
     print(json.dumps(plan, indent=2))
     print("FIT: " + plan["fit"] + " - " + plan["reason"])
     return plan
