@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -93,6 +93,15 @@ def _fit_plan(model_name, ctx):
     path = resolve_model(model_name)
     plan = fit_model(str(path), ctx=ctx)
     return plan.model_dump(mode="json")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return """<!doctype html><html><head><title>TetherFlow</title></head><body>
+<h1>TetherFlow</h1>
+<p>Dashboard lands in Module 6. The API is live:</p>
+<ul><li><a href="/api/health">/api/health</a></li><li><a href="/api/status">/api/status</a></li><li><a href="/api/doctor">/api/doctor</a></li></ul>
+</body></html>"""
 
 
 @app.get("/api/health")

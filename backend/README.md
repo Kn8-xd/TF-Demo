@@ -1,0 +1,69 @@
+# TetherFlow backend (Module 5)
+
+Thin FastAPI wrapper around the orchestrator. The dashboard (Module 6) and
+other clients talk to this instead of the terminal. No new logic lives here:
+every endpoint calls the orchestrator (`orchestrator/cli.py`), the planner
+(`planner/`), or `llama-server` through a small proxy, and returns JSON.
+
+## Run
+
+From the repo root, venv active:
+
+```
+python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+```
+
+Binds `127.0.0.1` only (never `0.0.0.0`). Dashboard placeholder at
+`http://127.0.0.1:8000/` (real dashboard lands in Module 6).
+
+## Endpoints
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/` | Dashboard placeholder (HTML). |
+| GET | `/api/health` | Backend itself is up (`{"status": "ok"}`). |
+| GET | `/api/status` | Stack state + current/last start job (`job` field). |
+| GET | `/api/devices` | Laptop + phone `DeviceStatus` list (mock: 2 fake devices). |
+| GET | `/api/fit?model=3B&ctx=2048` | `SplitPlan` for a model (query params). |
+| POST | `/api/plan` | Same as fit, JSON body `{"model", "ctx"}`. |
+| POST | `/api/start` | Start the stack in the background. Returns `202` + `job_id` at once; poll `/api/status` for `ready`/`failed`. Body `{"model", "cpu_only", "tensor_split"}`. Second start while one runs, or while already up, is `409 TF-API-002`. |
+| POST | `/api/stop` | Stop the stack (`do_down`). Returns `{"status": "down", ...}`. |
+| GET | `/api/doctor` | The 10 doctor checks (`passed`/`failed`/`total`). |
+| GET | `/api/metrics` | Cached `Metrics` (1s cache, never hits llama-server more than once/sec). |
+| POST | `/api/chat` | Chat proxy to llama-server `/v1/chat/completions`. Body `{"message", "max_tokens", "temperature"}`. Returns `{"reply", "tokens", "elapsed_ms"}`. Stack down is `503 TF-API-001`. |
+| POST | `/api/free-ram` | List (dry-run) or close allowlisted apps. Body `{"dry_run": true}` (default). Same allowlist as `free_ram.ps1`. |
+
+## Errors
+
+Backend errors are `{"error": "TF-API-xxx", "message": "...", "fix": "..."}`.
+Orchestrator / planner / ADB errors pass through unchanged (`TF-ORCH-xxx`,
+`TF-PLAN-xxx`, `TF-ADB-xxx`). HTTP codes: `404` model not found
+(`TF-PLAN-001`), `422` model does not fit (`TF-PLAN-003`), `409` start
+conflict (`TF-API-002`), `503` stack down / phone down / server unreachable.
+
+## Mock mode
+
+`TETHERFLOW_MOCK=1` makes the backend testable with no hardware: devices
+return the Module 1 mocks, metrics return 4.5 tok/s, chat returns a canned
+reply marked `[mock]`, start/stop run the mock orchestrator (which still
+starts a real laptop-only llama-server, so a mock start takes ~30-60s).
+No `if mock:` in response shaping; the flag only switches the data source.
+
+## Files
+
+- `app.py` — routes, thin. Each endpoint is a few lines.
+- `telemetry.py` — metrics fetch/parse (llama-server `/metrics`, `/health`, `/props`) + 1s cache + pause/resume for benchmarks.
+- `jobs.py` — background start job (one at a time, plain thread + lock).
+- `chat.py` — chat proxy to `/v1/chat/completions` (stdlib urllib).
+- `ram.py` — free-RAM helper (psutil allowlist, dry-run default).
+
+## Test
+
+```
+python tests/test_module5.py
+```
+
+Plain script (not pytest), 14 checks, mock mode, TestClient. Needs `httpx`
+(`pip install httpx`). Live smoke: start uvicorn, open
+`http://127.0.0.1:8000/api/health`, then `POST /api/start` / poll
+`/api/status` / `POST /api/stop`.
