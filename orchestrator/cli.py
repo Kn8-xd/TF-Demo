@@ -305,6 +305,27 @@ def _spawn_watchdog(config, run_dir):
     return proc.pid
 
 
+def _phone_setup_worker(config, out):
+    """P2-2: phone setup (push binaries + start rpc-server) for the
+    background thread. Runs Steps 5-6 so their ~6s overlaps the
+    fit-params/temp/ports steps on the main thread. Records
+    out["rpc_pid"] on success or out["error"] on failure. Prints the
+    progress lines as it goes (they interleave with the main thread's
+    lines, which is fine); the final "rpc-server on the phone (PID N)"
+    line is printed by the main thread after the join, with timing."""
+    try:
+        _push_phone_binaries(config)
+        rpc_pid = adb.rpc_server_running(config)
+        if rpc_pid:
+            print("rpc-server already on the phone.")
+        else:
+            print("starting rpc-server on the phone...")
+            rpc_pid = adb.start_rpc_server(config)
+        out["rpc_pid"] = rpc_pid
+    except Exception as e:
+        out["error"] = e
+
+
 def do_up(args):
     """Start the stack and prove the first token. Returns a dict for the
     backend / API (the CLI wrapper cmd_up prints the same lines and
@@ -354,6 +375,16 @@ def do_up(args):
                 "rpc_pid": 0, "llama_pid": 0,
                 "run_dir": "mock",
                 "url": "http://127.0.0.1:" + str(config["ports"]["llama_server"])}
+
+    # P2-2: start the phone setup (Steps 5-6: push binaries + rpc-server)
+    # in a background thread now, so its ~6s overlaps the fit-params /
+    # temp / ports steps below. The main thread joins it where Step 6
+    # used to be. Mock mode never reaches here (P1-7 returns above).
+    _phone_out = {}
+    _phone_thread = None
+    if not mock:
+        _phone_thread = threading.Thread(target=_phone_setup_worker, args=(config, _phone_out), daemon=True)
+        _phone_thread.start()
 
     # Step 1.5: cross-check the planner with llama-fit-params (M4.25).
     # Warn-only: the planner stays authoritative. Skipped in mock mode.
@@ -443,19 +474,15 @@ def do_up(args):
             else:
                 fix = "Run: python tetherflow.py down --force, then retry."
             raise TFError("TF-ORCH-005", "Port " + str(port) + " is already in use.", fix)
-    # Step 5: phone binaries (skipped in mock mode).
-    if not mock:
-        _push_phone_binaries(config)
-    # Step 6: phone rpc-server.
+    # Steps 5-6 (phone binaries + rpc-server) ran in the background thread
+    # (P2-2). Join it here: the rpc-server must be up before the forward.
     rpc_pid = None
     if not mock:
-        rpc_pid = adb.rpc_server_running(config)
-        if rpc_pid:
-            print("rpc-server already on the phone.")
-        else:
-            print("starting rpc-server on the phone...")
-            rpc_pid = adb.start_rpc_server(config)
-        print("rpc-server on the phone (PID " + rpc_pid + ") [" + _t() + "].")
+        _phone_thread.join()
+        if "error" in _phone_out:
+            raise _phone_out["error"]
+        rpc_pid = _phone_out.get("rpc_pid")
+        print("rpc-server on the phone (PID " + str(rpc_pid) + ") [" + _t() + "].")
     # Step 7: adb forward + liveness check (a reused server must answer).
     if not mock:
         fwd = AdbForward(config, rpc_port)

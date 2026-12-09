@@ -82,3 +82,70 @@ def chat_reply(message, max_tokens=256, temperature=0.7):
     if tokens is None:
         tokens = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
     return {"reply": reply, "tokens": int(tokens), "elapsed_ms": elapsed_ms}
+
+
+def chat_stream(message, max_tokens=256, temperature=0.7):
+    """P2-1: streaming chat. Yields {"token": str} per token as it arrives,
+    then a final {"done": True, "tokens": N, "elapsed_ms": M}. Raises
+    TFError like chat_reply if the stack is down (TF-API-001) or the
+    server does not answer (TF-API-005). Reads llama-server's SSE
+    (stream: true) line by line with stdlib urllib — no new dependency."""
+    if _is_mock():
+        # Canned mock stream: a few tokens with a small delay, so the
+        # dashboard's incremental rendering is actually exercised.
+        for tok in ["[mock] ", "The capital ", "of France ", "is Paris."]:
+            time.sleep(0.05)
+            yield {"token": tok}
+        yield {"done": True, "tokens": 8, "elapsed_ms": 120}
+        return
+    # Stack up?
+    try:
+        st = _call_quiet(do_status, None)
+    except Exception:
+        st = {"status": "down"}
+    if st.get("status") != "up":
+        raise TFError("TF-API-001", "stack is down. Press Start first.",
+                      "POST /api/start, wait for ready, then chat.")
+    model = st.get("model") or "3B"
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": message}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    tokens = 0
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                try:
+                    delta = obj["choices"][0].get("delta") or {}
+                    tok = delta.get("content")
+                except (KeyError, IndexError, TypeError):
+                    tok = None
+                if tok:
+                    tokens += 1
+                    yield {"token": tok}
+                usage = obj.get("usage") or {}
+                if usage.get("total_tokens"):
+                    tokens = int(usage["total_tokens"])
+    except urllib.error.HTTPError as e:
+        raise TFError("TF-API-005", "chat server replied HTTP " + str(e.code) + ".",
+                      "read the server log, then run: python tetherflow.py down, then up again.")
+    except urllib.error.URLError as e:
+        raise TFError("TF-API-005", "chat server unreachable: " + str(e.reason) + ".",
+                      "the stack may have died; run: python tetherflow.py down, then up again.")
+    elapsed_ms = int((time.time() - t0) * 1000)
+    yield {"done": True, "tokens": tokens, "elapsed_ms": elapsed_ms}

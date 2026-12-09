@@ -31,6 +31,7 @@ Binds `127.0.0.1` only (never `0.0.0.0`). Dashboard placeholder at
 | GET | `/api/doctor` | The 10 doctor checks (`passed`/`failed`/`total`). |
 | GET | `/api/metrics` | Cached `Metrics` (1s cache, never hits llama-server more than once/sec). Note: `mode` is only meaningful when `status == "running"` — a stopped stack reports `laptop_only` with `status: "down"`, which means nothing. |
 | POST | `/api/chat` | Chat proxy to llama-server `/v1/chat/completions`. Body `{"message", "max_tokens", "temperature"}`. Returns `{"reply", "tokens", "elapsed_ms"}`. Stack down is `503 TF-API-001`. |
+| POST | `/api/chat/stream` | Streaming chat (P2-1, SSE). Same body as `/api/chat`. Tokens arrive as `data: {"token": ...}` lines, then a final `data: {"done": true, "tokens": N, "elapsed_ms": M}` line. A mid-stream error arrives as `data: {"error": {...}}`. The dashboard uses this; `/api/chat` stays for simple clients. |
 | POST | `/api/free-ram` | List (dry-run) or close allowlisted apps. Body `{"dry_run": true}` (default). Same allowlist as `free_ram.ps1`. |
 
 ## Errors

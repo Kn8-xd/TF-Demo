@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import re
 import sys
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -241,6 +242,32 @@ def api_chat(req: ChatRequest):
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/chat/stream")
+def api_chat_stream(req: ChatRequest):
+    """P2-1: streaming chat (SSE). Tokens arrive as `data: {"token": ...}`
+    lines, then a final `data: {"done": true, "tokens": N,
+    "elapsed_ms": M}` line. If the stack is starting, this returns the
+    same 503 JSON as /api/chat instead of a stream. A TFError raised
+    mid-stream becomes a `data: {"error": {...}}` event, not a 500."""
+    job = jobs.get_job()
+    if job and job.get("status") == "starting":
+        return JSONResponse(status_code=503, content={
+            "error": "TF-API-001",
+            "message": "Stack is still starting. Wait for READY, then chat.",
+            "fix": "Wait for the status pill to turn green (up), then send your message.",
+        })
+
+    def _sse():
+        try:
+            for event in chat.chat_stream(req.message, req.max_tokens, req.temperature):
+                yield "data: " + json.dumps(event) + "\n\n"
+        except TFError as e:
+            _status, body = _tf_error_response(e)
+            yield "data: " + json.dumps({"error": body}) + "\n\n"
+
+    return StreamingResponse(_sse(), media_type="text/event-stream")
 
 
 @app.post("/api/free-ram")

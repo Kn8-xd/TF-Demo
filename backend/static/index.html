@@ -44,6 +44,13 @@
   <header>
     <h1>TetherFlow</h1>
     <span class="pill down" id="statusPill">down</span>
+    <!-- P2-4: pick the model to start. The header shows what WILL start;
+         modelLine (set by refreshStatus) shows what IS running. -->
+    <select id="modelSelect" title="Model to start">
+      <option value="3B" selected>3B</option>
+      <option value="7B">7B</option>
+      <option value="14B">14B</option>
+    </select>
     <span class="model" id="modelLine"></span>
   </header>
   <div class="controls">
@@ -125,10 +132,13 @@
     }
     chatLog.appendChild(div);
     chatLog.scrollTop = chatLog.scrollHeight;
+    return div; // P2-1: streaming appends tokens to this div.
   }
 
   async function doStart() {
-    setLog("Starting… (real up: phone + model load, usually ~30-60s)");
+    // P2-4: start the model the header shows, not a hardcoded "3B".
+    const model = $("modelSelect").value;
+    setLog("Starting " + model + "… (real up: phone + model load, usually ~30-60s)");
     const t0 = Date.now();
     // Elapsed-time ticker so the wait never looks frozen.
     if (startTimer) clearInterval(startTimer);
@@ -139,11 +149,11 @@
       if (s > 120) {
         setLog("Still starting… " + s + "s elapsed (the 14B takes a while — keep waiting).");
       } else {
-        setLog("Starting… " + s + "s elapsed (usually ~30-60s for the 3B model).");
+        setLog("Starting… " + s + "s elapsed (usually ~30-60s for the " + model + " model).");
       }
     }, 1000);
     try {
-      const r = await api("/api/start", { method: "POST", body: JSON.stringify({ model: "3B" }) });
+      const r = await api("/api/start", { method: "POST", body: JSON.stringify({ model: model }) });
       // Poll until the job is ready or failed. P1-8: 300s, not 120s —
       // a 14B up can exceed 120s, and giving up at 120s would strand it.
       for (let i = 0; i < 300; i++) {
@@ -193,7 +203,8 @@
 
   async function doFit() {
     try {
-      const p = await api("/api/fit?model=3B");
+      // P2-4: check the fit for the model the header shows.
+      const p = await api("/api/fit?model=" + encodeURIComponent($("modelSelect").value));
       setLog("fit: " + p.fit + " — " + p.total_layers + " layers. " + (p.reason || ""));
     } catch (e) { showError(e); }
   }
@@ -220,12 +231,60 @@
       addMsg("assistant", "Stack is down. Press Start first, wait for READY, then chat.");
       return;
     }
+    // P2-1: streaming chat. Tokens arrive over SSE and are appended to
+    // the assistant message as they come, instead of one long wait.
+    const div = addMsg("assistant", "");
     try {
-      const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ message: text }) });
-      addMsg("assistant", r.reply, r.tokens + " tokens · " + r.elapsed_ms + " ms");
+      const res = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: text }),
+      });
+      if (!res.ok) {
+        let msg = "HTTP " + res.status;
+        try { const e = await res.json(); msg = (e && e.message) ? e.message : msg; } catch (_) {}
+        div.textContent = "Could not chat: " + msg;
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let tokens = 0, elapsed = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of chunk.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            let ev;
+            try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+            if (ev.error) {
+              div.textContent = "Could not chat: " + (ev.error.message || "error");
+              showError(ev.error);
+              return;
+            }
+            if (ev.token) {
+              div.textContent += ev.token;
+              chatLog.scrollTop = chatLog.scrollHeight;
+            }
+            if (ev.done) { tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0; }
+          }
+        }
+      }
+      if (tokens || elapsed) {
+        const m = document.createElement("div");
+        m.className = "meta";
+        m.textContent = tokens + " tokens · " + elapsed + " ms";
+        div.appendChild(m);
+        chatLog.scrollTop = chatLog.scrollHeight;
+      }
     } catch (e) {
       const msg = e && e.message ? e.message : String(e);
-      addMsg("assistant", "Could not chat: " + msg);
+      div.textContent = "Could not chat: " + msg;
       showError(e);
     }
   }
