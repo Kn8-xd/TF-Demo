@@ -7,6 +7,7 @@ import io
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -121,13 +122,28 @@ def health():
     return {"status": "ok", "service": "tetherflow-backend"}
 
 
+# P1-2: cache the do_status dict for 2 s. The dashboard polls /api/status
+# every 1 s and do_status runs ~3 adb calls each time, so this roughly
+# halves the status cost. The job is NEVER cached — it is always attached
+# live, so a start/stop shows up immediately. Status is at most 2 s stale.
+STATUS_CACHE_TTL_S = 2.0
+_status_cache = {"value": None, "fetched_at": 0.0}
+
+
 @app.get("/api/status")
 def api_status():
-    try:
-        st = _call_quiet(do_status, None)
-    except TFError as e:
-        status, body = _tf_error_response(e)
-        return JSONResponse(status_code=status, content=body)
+    now = time.time()
+    cached = _status_cache["value"]
+    if cached is not None and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S:
+        st = dict(cached)
+    else:
+        try:
+            st = _call_quiet(do_status, None)
+        except TFError as e:
+            status, body = _tf_error_response(e)
+            return JSONResponse(status_code=status, content=body)
+        _status_cache["value"] = dict(st)
+        _status_cache["fetched_at"] = now
     st["job"] = jobs.get_job()
     return st
 
