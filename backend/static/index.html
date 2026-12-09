@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%23FF4D00'/><text x='50' y='68' font-size='55' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'>T</text></svg>">
+<title>TetherFlow</title>
+<style>
+  :root { --bg: #0A0A0B; --panel: #141416; --text: #ECE9E2; --muted: #9a978f; --accent: #FF4D00; --border: #2a2a2e; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 16px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 28px; margin: 0; }
+  .pill { padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; border: 1px solid var(--border); }
+  .pill.down { color: var(--muted); }
+  .pill.starting { color: var(--warn); border-color: var(--warn); }
+  .pill.up { color: var(--ok); border-color: var(--ok); }
+  .pill.failed { color: var(--bad); border-color: var(--bad); }
+  .model { color: var(--muted); font-size: 13px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0; }
+  button { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px 16px; font-size: 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .log { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 13px; color: var(--muted); min-height: 40px; white-space: pre-wrap; }
+  .chat { margin-top: 16px; }
+  .chat-log { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-height: 120px; max-height: 300px; overflow-y: auto; }
+  .msg { margin: 8px 0; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { color: var(--accent); }
+  .msg.assistant { color: var(--text); }
+  .msg .meta { font-size: 11px; color: var(--muted); }
+  .chat-input { display: flex; gap: 8px; margin-top: 8px; }
+  .chat-input input { flex: 1; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+  @media (max-width: 600px) {
+    .wrap { padding: 12px; }
+    h1 { font-size: 22px; }
+    .controls button { flex: 1 1 45%; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>TetherFlow</h1>
+    <span class="pill down" id="statusPill">down</span>
+    <span class="model" id="modelLine"></span>
+  </header>
+  <div class="controls">
+    <button id="btnStart" class="primary">Start</button>
+    <button id="btnStop">Stop</button>
+    <button id="btnDoctor">Check Health</button>
+    <button id="btnFit">Check Fit</button>
+    <button id="btnRam">Free RAM</button>
+  </div>
+  <div class="log" id="logLine">Ready. Press Start to bring the stack up.</div>
+  <div class="chat">
+    <div class="chat-log" id="chatLog"></div>
+    <div class="chat-input">
+      <input id="chatInput" type="text" placeholder="Ask the model…" autocomplete="off">
+      <button id="btnSend" class="primary">Send</button>
+    </div>
+  </div>
+</div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const logEl = $("logLine"), pill = $("statusPill"), modelEl = $("modelLine");
+  const chatLog = $("chatLog"), chatInput = $("chatInput");
+  let currentStatus = "down";
+  let startTimer = null;
+
+  function setLog(text) { logEl.textContent = text; }
+
+  function showError(err) {
+    // API errors carry {error, message, fix}. Show plain English, never a traceback.
+    const msg = err && err.message ? err.message : String(err);
+    const fix = err && err.fix ? " Fix: " + err.fix : "";
+    setLog("Error: " + msg + fix);
+  }
+
+  async function api(path, opts) {
+    const res = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw body;
+    return body;
+  }
+
+  function setPill(status) {
+    currentStatus = status;
+    pill.textContent = status;
+    pill.className = "pill " + (status === "up" ? "up" : status === "starting" ? "starting" : status === "failed" ? "failed" : "down");
+    // Stop is disabled while a start is running (stopping mid-start races
+    // the background job and returns a confusing 400). Use the terminal
+    // `python tetherflow.py down --force` if a start is truly stuck.
+    // Start is disabled while starting AND while already up (pressing it
+    // again just returns 409 "already up").
+    $("btnStop").disabled = (status === "starting");
+    $("btnStart").disabled = (status === "starting" || status === "up");
+  }
+
+  async function refreshStatus() {
+    try {
+      const st = await api("/api/status");
+      const job = st.job;
+      if (job && job.status === "starting") { setPill("starting"); }
+      else if (st.status === "up") { setPill("up"); }
+      else if (job && job.status === "failed") { setPill("failed"); }
+      else { setPill("down"); }
+      modelEl.textContent = st.model ? st.model : "";
+    } catch (e) {
+      setPill("down");
+    }
+  }
+
+  function addMsg(cls, text, meta) {
+    const div = document.createElement("div");
+    div.className = "msg " + cls;
+    div.textContent = text;
+    if (meta) {
+      const m = document.createElement("div");
+      m.className = "meta";
+      m.textContent = meta;
+      div.appendChild(m);
+    }
+    chatLog.appendChild(div);
+    chatLog.scrollTop = chatLog.scrollHeight;
+  }
+
+  async function doStart() {
+    setLog("Starting… (real up: phone + model load, usually ~30-60s)");
+    const t0 = Date.now();
+    // Elapsed-time ticker so the wait never looks frozen.
+    if (startTimer) clearInterval(startTimer);
+    startTimer = setInterval(() => {
+      const s = Math.floor((Date.now() - t0) / 1000);
+      setLog("Starting… " + s + "s elapsed (usually ~30-60s for the 3B model).");
+    }, 1000);
+    try {
+      const r = await api("/api/start", { method: "POST", body: JSON.stringify({ model: "3B" }) });
+      // Poll until the job is ready or failed.
+      for (let i = 0; i < 120; i++) {
+        await new Promise((res) => setTimeout(res, 1000));
+        const st = await api("/api/status");
+        const job = st.job;
+        if (job && job.status === "ready") {
+          clearInterval(startTimer); startTimer = null;
+          setLog("Ready. " + (job.result && job.result.model ? job.result.model : "") + " is up.");
+          refreshStatus();
+          return;
+        }
+        if (job && job.status === "failed") {
+          clearInterval(startTimer); startTimer = null;
+          showError(job.error);
+          refreshStatus();
+          return;
+        }
+      }
+      clearInterval(startTimer); startTimer = null;
+      setLog("Start timed out after 120s. Check the terminal / status.");
+    } catch (e) {
+      clearInterval(startTimer); startTimer = null;
+      showError(e);
+    }
+    refreshStatus();
+  }
+
+  async function doStop() {
+    try {
+      const r = await api("/api/stop", { method: "POST", body: JSON.stringify({}) });
+      setLog("Stopped. Ports 50052 + 8080 free.");
+    } catch (e) { showError(e); }
+    refreshStatus();
+  }
+
+  async function doDoctor() {
+    try {
+      const d = await api("/api/doctor");
+      if (d.passed === d.total) setLog("doctor " + d.passed + "/" + d.total + " PASS");
+      else {
+        const bad = d.checks.filter((c) => c.status !== "PASS").map((c) => c.name + ": " + c.detail).join("; ");
+        setLog("doctor " + d.passed + "/" + d.total + " PASS. " + bad);
+      }
+    } catch (e) { showError(e); }
+  }
+
+  async function doFit() {
+    try {
+      const p = await api("/api/fit?model=3B");
+      setLog("fit: " + p.fit + " — " + p.total_layers + " layers. " + (p.reason || ""));
+    } catch (e) { showError(e); }
+  }
+
+  async function doRam() {
+    try {
+      const r = await api("/api/free-ram", { method: "POST", body: JSON.stringify({ dry_run: true }) });
+      setLog("Dry run: " + r.count + " processes, " + r.total_mb + " MB would be freed. Nothing closed.");
+    } catch (e) { showError(e); }
+  }
+
+  async function doChat() {
+    const text = chatInput.value.trim();
+    if (!text) return;
+    chatInput.value = "";
+    addMsg("user", text);
+    // Don't send while starting/down — say so plainly instead of letting
+    // the API return a misleading "stack is down" for a starting stack.
+    if (currentStatus === "starting") {
+      addMsg("assistant", "Still starting — wait for the status pill to turn green (up), then chat.");
+      return;
+    }
+    if (currentStatus === "down") {
+      addMsg("assistant", "Stack is down. Press Start first, wait for READY, then chat.");
+      return;
+    }
+    try {
+      const r = await api("/api/chat", { method: "POST", body: JSON.stringify({ message: text }) });
+      addMsg("assistant", r.reply, r.tokens + " tokens · " + r.elapsed_ms + " ms");
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      addMsg("assistant", "Could not chat: " + msg);
+      showError(e);
+    }
+  }
+
+  $("btnStart").addEventListener("click", doStart);
+  $("btnStop").addEventListener("click", doStop);
+  $("btnDoctor").addEventListener("click", doDoctor);
+  $("btnFit").addEventListener("click", doFit);
+  $("btnRam").addEventListener("click", doRam);
+  $("btnSend").addEventListener("click", doChat);
+  chatInput.addEventListener("keydown", (e) => { if (e.key === "Enter") doChat(); });
+
+  refreshStatus();
+  setInterval(refreshStatus, 1000);
+</script>
+</body>
+</html>

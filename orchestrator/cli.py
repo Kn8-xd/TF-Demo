@@ -127,7 +127,12 @@ def phone_layers_for(plan, total_layers, model_path, config):
             phone_layers = a.get("layer_count", 0)
             if phone_layers > 0:
                 return phone_layers
-    forced = total_layers // 3
+    # Speed (2026-12-09): force 1/6 of the layers, not 1/3. The phone still
+    # holds real layers and computes them (proof intact), but the USB transfer
+    # is half the size, so `up` starts much faster. The 14B still gets its
+    # planner-assigned phone layers (it needs them to fit); this only trims
+    # the forced demo split for models that fit the laptop alone (3B).
+    forced = total_layers // 6
     max_share = int(total_layers * config["planner"]["max_phone_share_pct"] / 100)
     forced = min(forced, max_share)
     try:
@@ -194,7 +199,9 @@ def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
 
 def first_token(port, prompt="The capital of France is"):
     url = "http://127.0.0.1:" + str(port) + "/completion"
-    payload = json.dumps({"prompt": prompt, "n_predict": 8, "temperature": 0}).encode("utf-8")
+    # Speed (2026-12-09): 2 tokens is enough to prove generation works.
+    # 8 tokens wasted ~2s at pooled speed for no extra proof.
+    payload = json.dumps({"prompt": prompt, "n_predict": 2, "temperature": 0}).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -273,33 +280,54 @@ def do_up(args):
 
     # Step 1.5: cross-check the planner with llama-fit-params (M4.25).
     # Warn-only: the planner stays authoritative. Skipped in mock mode.
+    # Speed (2026-12-09): cached per model file. If the model is unchanged
+    # since the last successful cross-check, skip the subprocess (it reloads
+    # the model metadata every time for the same answer).
     if not mock:
+        _fit_cache = REPO_ROOT / ".tetherflow-fitcache.json"
+        _fit_cached = False
         try:
-            import re, subprocess
-            fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
-            gpu_layers = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", []) if a.get("compute") == "gpu")
-            fit_out = subprocess.run([str(fit_exe), "-m", str(model), "-c", str(config["planner"]["context_length"]), "-ngl", str(gpu_layers), "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit", "off", "--fit-print", "on"], capture_output=True, text=True, timeout=120).stdout
-            fit_rows = {}
-            for fit_line in fit_out.splitlines():
-                fit_m = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", fit_line.strip())
-                if fit_m:
-                    fit_rows[fit_m.group(1)] = [int(x) for x in fit_m.groups()[1:]]
-            if fit_rows:
-                tool_ctx = sum(v[1] for v in fit_rows.values())
-                plan_ctx = float(plan.get("context_gb", 0)) * 1024
-                tool_gpu = fit_rows.get("CUDA0", [0, 0, 0])[0]
-                plan_gpu = sum(float(a.get("est_ram_gb", 0)) * 1024 for a in plan.get("assignments", []) if a.get("compute") == "gpu")
-                warns = []
-                if plan_ctx > 0 and abs(tool_ctx - plan_ctx) / plan_ctx > 0.5:
-                    warns.append("KV " + str(round(plan_ctx)) + " vs " + str(tool_ctx) + " MiB")
-                if plan_gpu > 0 and abs(tool_gpu - plan_gpu) / plan_gpu > 0.25:
-                    warns.append("GPU " + str(round(plan_gpu)) + " vs " + str(tool_gpu) + " MiB")
-                if warns:
-                    print("warn: fit-params disagrees with the planner (" + "; ".join(warns) + ") - planner wins, continuing.")
-                else:
-                    print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB)")
+            _st = model.stat()
+            _c = json.loads(_fit_cache.read_text(encoding="utf-8"))
+            _fit_cached = (_c.get("model") == str(model)
+                           and _c.get("size") == _st.st_size
+                           and _c.get("mtime") == _st.st_mtime)
         except Exception:
-            pass
+            _fit_cached = False
+        if _fit_cached:
+            print("fit-params cross-check: skipped (model unchanged)")
+        else:
+            try:
+                import re, subprocess
+                fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
+                gpu_layers = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", []) if a.get("compute") == "gpu")
+                fit_out = subprocess.run([str(fit_exe), "-m", str(model), "-c", str(config["planner"]["context_length"]), "-ngl", str(gpu_layers), "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit", "off", "--fit-print", "on"], capture_output=True, text=True, timeout=120).stdout
+                fit_rows = {}
+                for fit_line in fit_out.splitlines():
+                    fit_m = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", fit_line.strip())
+                    if fit_m:
+                        fit_rows[fit_m.group(1)] = [int(x) for x in fit_m.groups()[1:]]
+                if fit_rows:
+                    tool_ctx = sum(v[1] for v in fit_rows.values())
+                    plan_ctx = float(plan.get("context_gb", 0)) * 1024
+                    tool_gpu = fit_rows.get("CUDA0", [0, 0, 0])[0]
+                    plan_gpu = sum(float(a.get("est_ram_gb", 0)) * 1024 for a in plan.get("assignments", []) if a.get("compute") == "gpu")
+                    warns = []
+                    if plan_ctx > 0 and abs(tool_ctx - plan_ctx) / plan_ctx > 0.5:
+                        warns.append("KV " + str(round(plan_ctx)) + " vs " + str(tool_ctx) + " MiB")
+                    if plan_gpu > 0 and abs(tool_gpu - plan_gpu) / plan_gpu > 0.25:
+                        warns.append("GPU " + str(round(plan_gpu)) + " vs " + str(tool_gpu) + " MiB")
+                    if warns:
+                        print("warn: fit-params disagrees with the planner (" + "; ".join(warns) + ") - planner wins, continuing.")
+                    else:
+                        print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB)")
+                    try:
+                        _st2 = model.stat()
+                        _fit_cache.write_text(json.dumps({"model": str(model), "size": _st2.st_size, "mtime": _st2.st_mtime}), encoding="utf-8")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
     # Step 2: phone present (skipped in mock mode, where the phone is fake).
     if not mock and not adb.device_present(config):
         raise TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",

@@ -13,3 +13,4 @@ llama-android/
 llama-android.tar.gz
 .tetherflow-state.json
 logs/
+.tetherflow-fitcache.json

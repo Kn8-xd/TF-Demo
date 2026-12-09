@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -95,15 +96,6 @@ def _fit_plan(model_name, ctx):
     return plan.model_dump(mode="json")
 
 
-@app.get("/", response_class=HTMLResponse)
-def index():
-    return """<!doctype html><html><head><title>TetherFlow</title></head><body>
-<h1>TetherFlow</h1>
-<p>Dashboard lands in Module 6. The API is live:</p>
-<ul><li><a href="/api/health">/api/health</a></li><li><a href="/api/status">/api/status</a></li><li><a href="/api/doctor">/api/doctor</a></li></ul>
-</body></html>"""
-
-
 @app.get("/api/health")
 def health():
     return {"status": "ok", "service": "tetherflow-backend"}
@@ -169,6 +161,13 @@ def api_start(req: StartRequest):
 
 @app.post("/api/stop")
 def api_stop():
+    job = jobs.get_job()
+    if job and job.get("status") == "starting":
+        return JSONResponse(status_code=409, content={
+            "error": "TF-API-002",
+            "message": "A start is in progress. Wait for it to finish, then press Stop.",
+            "fix": "If the start is stuck, run: python tetherflow.py down --force",
+        })
     try:
         return _call_quiet(do_down, argparse.Namespace(force=False))
     except TFError as e:
@@ -178,6 +177,13 @@ def api_stop():
 
 @app.post("/api/chat")
 def api_chat(req: ChatRequest):
+    job = jobs.get_job()
+    if job and job.get("status") == "starting":
+        return JSONResponse(status_code=503, content={
+            "error": "TF-API-001",
+            "message": "Stack is still starting. Wait for READY, then chat.",
+            "fix": "Wait for the status pill to turn green (up), then send your message.",
+        })
     try:
         return chat.chat_reply(req.message, req.max_tokens, req.temperature)
     except TFError as e:
@@ -202,3 +208,10 @@ def api_doctor():
 @app.get("/api/metrics")
 def api_metrics():
     return telemetry.get_metrics()
+
+
+# Module 6 dashboard: serve backend/static/ at /. Mounted LAST so the
+# /api/* routes above take precedence. html=True serves index.html at /.
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+if _STATIC_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(_STATIC_DIR), html=True), name="static")
