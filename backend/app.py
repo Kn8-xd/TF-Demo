@@ -1,10 +1,143 @@
 # backend/app.py - TetherFlow backend (Module 5). Thin FastAPI wrapper around the orchestrator.
-# v1: health only. Endpoints are added one at a time, each verified.
+# Step 4: read-only endpoints (status, devices, fit, plan, doctor, metrics).
+# Each endpoint calls the orchestrator/planner and returns JSON. No new logic here.
+import contextlib
+import io
+import os
+import sys
+from pathlib import Path
+
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config_loader import load_config
+from mock.mock_devices import get_mock_devices
+from orchestrator.cli import do_doctor, do_status, resolve_model
+from orchestrator.errors import TFError
+from planner.device_probe import probe_laptop, probe_phone
+from planner.fit_advisor import fit_model
+from backend import telemetry
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
 
 app = FastAPI(title="TetherFlow", version="0.1.0")
+
+
+def _is_mock():
+    return os.environ.get("TETHERFLOW_MOCK", "") == "1"
+
+
+def _config():
+    return load_config(str(CONFIG_PATH))
+
+
+def _default_ctx():
+    try:
+        return int(_config()["planner"]["context_length"])
+    except Exception:
+        return 2048
+
+
+def _call_quiet(fn, *args):
+    """Run an orchestrator do_* that prints CLI lines, capturing stdout so the
+    server log is not flooded. Returns the dict it returns."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        return fn(*args)
+
+
+def _tf_error_response(e):
+    """Map a TFError to (status_code, error dict)."""
+    code = e.code or "TF-API-000"
+    if code == "TF-PLAN-001":
+        status = 404
+    elif code == "TF-PLAN-003":
+        status = 422
+    elif code.startswith("TF-ADB"):
+        status = 503
+    else:
+        status = 400
+    return status, {"error": code, "message": e.message, "fix": e.fix}
+
+
+class PlanRequest(BaseModel):
+    model: str = "3B"
+    ctx: int | None = None
+
+
+def _fit_plan(model_name, ctx):
+    """Resolve a model name + ctx to a SplitPlan dict. Raises TFError."""
+    path = resolve_model(model_name)
+    plan = fit_model(str(path), ctx=ctx)
+    return plan.model_dump(mode="json")
 
 
 @app.get("/api/health")
 def health():
     return {"status": "ok", "service": "tetherflow-backend"}
+
+
+@app.get("/api/status")
+def api_status():
+    try:
+        return _call_quiet(do_status, None)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
+
+
+@app.get("/api/devices")
+def api_devices():
+    if _is_mock():
+        return [d.model_dump(mode="json") for d in get_mock_devices()]
+    devices = []
+    try:
+        devices.append(probe_laptop().model_dump(mode="json"))
+    except Exception as e:
+        return JSONResponse(status_code=503, content={"error": "TF-API-004", "message": "laptop probe failed: " + str(e), "fix": "check psutil and tetherflow.toml"})
+    try:
+        devices.append(probe_phone().model_dump(mode="json"))
+    except Exception as e:
+        # Phone unplugged / adb down: return laptop only. The dashboard shows
+        # one device; the phone error is logged server-side.
+        print("[backend] phone probe failed: " + str(e))
+    return devices
+
+
+@app.get("/api/fit")
+def api_fit(model: str = "3B", ctx: int | None = None):
+    if ctx is None:
+        ctx = _default_ctx()
+    try:
+        return _fit_plan(model, ctx)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/plan")
+def api_plan(req: PlanRequest):
+    ctx = req.ctx if req.ctx is not None else _default_ctx()
+    try:
+        return _fit_plan(req.model, ctx)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
+
+
+@app.get("/api/doctor")
+def api_doctor():
+    try:
+        return _call_quiet(do_doctor, None)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
+
+
+@app.get("/api/metrics")
+def api_metrics():
+    return telemetry.get_metrics()
