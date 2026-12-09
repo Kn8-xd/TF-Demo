@@ -340,12 +340,19 @@ def do_up(args):
     if not mock:
         _fit_cache = REPO_ROOT / ".tetherflow-fitcache.json"
         _fit_cached = False
+        # P1-5: the cross-check result depends on ctx and GPU layers, not
+        # just the model file. A config change (or a different free-RAM
+        # split) must re-run the check, so both are part of the cache key.
+        _ctx = config["planner"]["context_length"]
+        _ngl = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", []) if a.get("compute") == "gpu")
         try:
             _st = model.stat()
             _c = json.loads(_fit_cache.read_text(encoding="utf-8"))
             _fit_cached = (_c.get("model") == str(model)
                            and _c.get("size") == _st.st_size
-                           and _c.get("mtime") == _st.st_mtime)
+                           and _c.get("mtime") == _st.st_mtime
+                           and _c.get("ctx") == _ctx
+                           and _c.get("ngl") == _ngl)
         except Exception:
             _fit_cached = False
         if _fit_cached:
@@ -354,8 +361,8 @@ def do_up(args):
             try:
                 import re, subprocess
                 fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
-                gpu_layers = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", []) if a.get("compute") == "gpu")
-                fit_out = subprocess.run([str(fit_exe), "-m", str(model), "-c", str(config["planner"]["context_length"]), "-ngl", str(gpu_layers), "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit", "off", "--fit-print", "on"], capture_output=True, text=True, timeout=120).stdout
+                gpu_layers = _ngl
+                fit_out = subprocess.run([str(fit_exe), "-m", str(model), "-c", str(_ctx), "-ngl", str(gpu_layers), "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit", "off", "--fit-print", "on"], capture_output=True, text=True, timeout=120).stdout
                 fit_rows = {}
                 for fit_line in fit_out.splitlines():
                     fit_m = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", fit_line.strip())
@@ -377,7 +384,7 @@ def do_up(args):
                         print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB) [" + _t() + "]")
                     try:
                         _st2 = model.stat()
-                        _fit_cache.write_text(json.dumps({"model": str(model), "size": _st2.st_size, "mtime": _st2.st_mtime}), encoding="utf-8")
+                        _fit_cache.write_text(json.dumps({"model": str(model), "size": _st2.st_size, "mtime": _st2.st_mtime, "ctx": _ctx, "ngl": _ngl}), encoding="utf-8")
                     except Exception:
                         pass
             except Exception:
