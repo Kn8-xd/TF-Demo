@@ -1,6 +1,7 @@
 # backend/app.py - TetherFlow backend (Module 5). Thin FastAPI wrapper around the orchestrator.
-# Step 4: read-only endpoints (status, devices, fit, plan, doctor, metrics).
+# Step 5: read-only endpoints + background start/stop (jobs.py).
 # Each endpoint calls the orchestrator/planner and returns JSON. No new logic here.
+import argparse
 import contextlib
 import io
 import os
@@ -15,11 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config_loader import load_config
 from mock.mock_devices import get_mock_devices
-from orchestrator.cli import do_doctor, do_status, resolve_model
+from orchestrator.cli import do_doctor, do_down, do_status, resolve_model
 from orchestrator.errors import TFError
 from planner.device_probe import probe_laptop, probe_phone
 from planner.fit_advisor import fit_model
-from backend import telemetry
+from backend import jobs, telemetry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
@@ -69,6 +70,12 @@ class PlanRequest(BaseModel):
     ctx: int | None = None
 
 
+class StartRequest(BaseModel):
+    model: str = "3B"
+    cpu_only: bool = False
+    tensor_split: str | None = None
+
+
 def _fit_plan(model_name, ctx):
     """Resolve a model name + ctx to a SplitPlan dict. Raises TFError."""
     path = resolve_model(model_name)
@@ -84,10 +91,12 @@ def health():
 @app.get("/api/status")
 def api_status():
     try:
-        return _call_quiet(do_status, None)
+        st = _call_quiet(do_status, None)
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
+    st["job"] = jobs.get_job()
+    return st
 
 
 @app.get("/api/devices")
@@ -124,6 +133,23 @@ def api_plan(req: PlanRequest):
     ctx = req.ctx if req.ctx is not None else _default_ctx()
     try:
         return _fit_plan(req.model, ctx)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
+
+
+@app.post("/api/start", status_code=202)
+def api_start(req: StartRequest):
+    job, err = jobs.start_job(req.model, req.cpu_only, req.tensor_split)
+    if err:
+        return JSONResponse(status_code=409, content=err)
+    return {"status": "starting", "job_id": job["job_id"], "model": job["model"]}
+
+
+@app.post("/api/stop")
+def api_stop():
+    try:
+        return _call_quiet(do_down, argparse.Namespace(force=False))
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
