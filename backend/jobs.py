@@ -63,25 +63,35 @@ def start_job(model, cpu_only=False, tensor_split=None):
     (None, error_dict) with a 409 reason if a start is already running or the
     stack is already up. The caller maps error_dict to the HTTP response."""
     global _job
+    job_id = _new_job_id()
+    started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    job = {"job_id": job_id, "status": "starting", "model": model,
+           "started_at": started_at, "result": None, "error": None}
+    # P1-9: claim the slot under the lock BEFORE calling do_status.
+    # do_status takes time (it prints, reads the state file, probes the
+    # port), so two concurrent calls could both see "no start in
+    # progress", both call do_status, and both start do_up — two 202s.
+    # Claiming first makes the second call see "starting" and return 409.
     with _lock:
         if _job and _job.get("status") == "starting":
             return None, {"error": "TF-API-002", "message": "a start is already in progress",
                           "fix": "wait for the current start to finish, then retry.",
                           "job_id": _job["job_id"]}
+        prev_job = _job
+        _job = job
     # Already up? (do_status prints, so suppress it; it does not raise.)
     try:
         st = _call_quiet(do_status, None)
     except Exception:
         st = {"status": "down"}
     if st.get("status") == "up":
+        # Roll the claim back so a later start is not blocked by a job
+        # that never actually started.
+        with _lock:
+            if _job is job:
+                _job = prev_job
         return None, {"error": "TF-API-002", "message": "stack is already up",
                       "fix": "press Stop first, or use the running stack."}
-    job_id = _new_job_id()
-    started_at = time.strftime("%Y-%m-%d %H:%M:%S")
-    job = {"job_id": job_id, "status": "starting", "model": model,
-           "started_at": started_at, "result": None, "error": None}
-    with _lock:
-        _job = job
     t = threading.Thread(target=_run_up, args=(job_id, model, cpu_only, tensor_split, started_at), daemon=True)
     t.start()
     return dict(job), None
