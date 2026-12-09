@@ -1,9 +1,21 @@
-"""Probe real RAM: laptop via psutil, phone via adb shell /proc/meminfo."""
+"""Probe real RAM: laptop via psutil, phone via adb shell /proc/meminfo.
+
+Speed (2026-12-09, P0-1 + P0-2): the phone probe used 6 separate adb calls
+(measured ~0.14s each, ~0.8s total). It now uses ONE combined `adb shell`
+call that prints memory, model, Android version, cores and hardware together,
+and the phone's static fields (model, Android, cores, hardware, total RAM)
+are cached per serial in .tetherflow-phonecache.json, so later probes only
+re-read MemAvailable (1 call). The serial key is mandatory: a phone swap
+must never reuse another phone's fields.
+"""
+import json
 import subprocess, time, platform
 from pathlib import Path
 import psutil
 from config_loader import load_config, get_adb_path
 from contracts.models import DeviceStatus
+
+_CACHE_FILE = ".tetherflow-phonecache.json"
 
 def _gb(b):
     return round(b / 1024**3, 2)
@@ -34,6 +46,84 @@ def _adb_shell(adb, *args):
         raise RuntimeError(r.stderr.strip() or "adb shell failed")
     return r.stdout
 
+def _cache_path():
+    return Path(__file__).resolve().parent.parent / _CACHE_FILE
+
+def _load_phone_cache():
+    try:
+        p = _cache_path()
+        if not p.exists():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _save_phone_cache(cache):
+    try:
+        _cache_path().write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:
+        pass
+
+def _first_line(lines, start, end):
+    """First non-empty line between markers start and end (exclusive)."""
+    try:
+        i = lines.index(start)
+    except ValueError:
+        return ""
+    j = lines.index(end, i + 1) if end else len(lines)
+    for line in lines[i + 1:j]:
+        line = line.strip()
+        if line:
+            return line
+    return ""
+
+def _parse_meminfo_lines(lines):
+    """MemTotal / MemAvailable (kB) out of /proc/meminfo lines."""
+    vals = {}
+    for line in lines:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            parts = v.strip().split()
+            if parts:
+                vals[k.strip()] = parts[0]
+    return int(vals.get("MemTotal", 0)), int(vals.get("MemAvailable", 0))
+
+def _probe_phone_combined(adb):
+    """One adb shell call returning every phone field at once."""
+    cmd = ("grep -E 'MemTotal|MemAvailable' /proc/meminfo; echo __TF_MODEL__; "
+           "getprop ro.product.model; echo __TF_ANDROID__; "
+           "getprop ro.build.version.release; echo __TF_CORES__; "
+           "nproc; echo __TF_HW__; getprop ro.hardware")
+    out = _adb_shell(adb, cmd)
+    lines = out.splitlines()
+    # meminfo lines come before the first marker.
+    try:
+        mem_end = lines.index("__TF_MODEL__")
+    except ValueError:
+        mem_end = len(lines)
+    total_kb, avail_kb = _parse_meminfo_lines(lines[:mem_end])
+    model = _first_line(lines, "__TF_MODEL__", "__TF_ANDROID__") or "unknown"
+    android_ver = _first_line(lines, "__TF_ANDROID__", "__TF_CORES__")
+    try:
+        cores = int(_first_line(lines, "__TF_CORES__", "__TF_HW__"))
+        if cores <= 0:
+            cores = 1
+    except Exception:
+        cores = 1
+    cpu = _first_line(lines, "__TF_HW__", None) or "unknown"
+    return {
+        "total_kb": total_kb, "avail_kb": avail_kb,
+        "model": model, "android_ver": android_ver,
+        "cores": cores, "cpu": cpu,
+    }
+
+def _probe_memavail(adb):
+    """Only MemAvailable (kB). Used when the static fields are cached."""
+    out = _adb_shell(adb, "grep", "MemAvailable", "/proc/meminfo")
+    _, avail_kb = _parse_meminfo_lines(out.splitlines())
+    return avail_kb
+
 def probe_phone(config=None):
     cfg = config or load_config()
     adb = get_adb_path(cfg)
@@ -47,39 +137,41 @@ def probe_phone(config=None):
     if not lines:
         raise RuntimeError("TF-ADB-001: No device found. Check cable, USB Debugging ON, tap Allow on phone. Run: .\\platform-tools\\adb.exe devices")
     serial = lines[0].split("\t")[0].strip()
-    meminfo = _adb_shell(adb, "cat", "/proc/meminfo")
-    vals = {}
-    for line in meminfo.splitlines():
-        if ":" in line:
-            k, v = line.split(":", 1)
-            vals[k.strip()] = v.strip().split()[0]
-    total_kb = int(vals.get("MemTotal", 0))
-    avail_kb = int(vals.get("MemAvailable", 0))
+    # P0-2: static fields are cached per serial. On a hit, only MemAvailable
+    # is re-probed (free RAM changes; the rest does not).
+    cache = _load_phone_cache()
+    entry = cache.get(serial) if isinstance(cache, dict) else None
+    if isinstance(entry, dict) and entry.get("model") and entry.get("total_kb"):
+        avail_kb = _probe_memavail(adb)
+        total_kb = int(entry["total_kb"])
+        model = entry["model"]
+        android_ver = entry.get("android_ver", "")
+        cores = int(entry.get("cores", 1) or 1)
+        cpu = entry.get("cpu", "unknown")
+    else:
+        # P0-1: one combined call for every field.
+        fields = _probe_phone_combined(adb)
+        total_kb = fields["total_kb"]
+        avail_kb = fields["avail_kb"]
+        model = fields["model"]
+        android_ver = fields["android_ver"]
+        cores = fields["cores"]
+        cpu = fields["cpu"]
+        try:
+            cache[serial] = {
+                "model": model, "android_ver": android_ver,
+                "cores": cores, "cpu": cpu, "total_kb": total_kb,
+            }
+            _save_phone_cache(cache)
+        except Exception:
+            pass
     total = round(total_kb / 1024**2, 2)
     free = round(avail_kb / 1024**2, 2)
     usable = round(max(0.0, free - head), 2)
     warnings = []
     if free < min_free:
         warnings.append(f"Phone free RAM low ({free}GB < min {min_free}GB) - close phone apps before running")
-    try:
-        model = _adb_shell(adb, "getprop", "ro.product.model").strip() or "unknown"
-    except Exception:
-        model = "unknown"
-    try:
-        android_ver = _adb_shell(adb, "getprop", "ro.build.version.release").strip() or ""
-        os_name = f"Android {android_ver}".strip()
-    except Exception:
-        os_name = "Android"
-    try:
-        cores = int(_adb_shell(adb, "nproc").strip())
-        if cores <= 0:
-            cores = 1
-    except Exception:
-        cores = 1
-    try:
-        cpu = _adb_shell(adb, "getprop", "ro.hardware").strip() or "unknown"
-    except Exception:
-        cpu = "unknown"
+    os_name = f"Android {android_ver}".strip() if android_ver else "Android"
     return DeviceStatus(
         device_id=serial, type="phone", model=model, os=os_name,
         total_ram_gb=total, free_ram_gb=free, usable_ram_gb=usable,
