@@ -238,7 +238,9 @@ def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
                         return True
         except Exception:
             pass
-        time.sleep(1)
+        # P1-3: poll every 0.5s instead of 1s. The deadline is unchanged,
+        # so this only notices a healthy server sooner (~0.5s per up).
+        time.sleep(0.5)
     stage = ""
     if config is not None and llama_pid is not None:
         stage = " Hung stage: " + _diagnose_unhealthy(config, port, rpc_port or 50052, llama_pid) + "."

@@ -194,8 +194,10 @@ def start_rpc_server(config):
     The phone-side script sets LD_LIBRARY_PATH; without it the linker
     cannot find libggml.so."""
     shell(config, "nohup /data/local/tmp/start-rpc.sh >/data/local/tmp/rpc-server.log 2>&1 &")
-    for _ in range(5):
-        time.sleep(1)
+    # P1-3: poll every 0.5s instead of 1s (10 x 0.5s keeps the same 5s
+    # total timeout). Notices a started rpc-server sooner (~0.5s per up).
+    for _ in range(10):
+        time.sleep(0.5)
         pid = rpc_server_running(config)
         if pid:
             return pid
