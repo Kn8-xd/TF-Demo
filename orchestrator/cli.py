@@ -160,6 +160,45 @@ def phone_layers_for(plan, total_layers, model_path, config):
     return forced
 
 
+def _actual_assignments(plan, phone_layers, total_layers):
+    """Rebuild the layer assignments to match the ACTUAL split the server
+    runs, not just the planner's. The planner assigns 0 phone layers when
+    a model fits the laptop alone (3B), but do_up forces phone_layers onto
+    the phone so the run crosses USB. run.json and the do_up return must
+    record the real split, or telemetry/the dashboard shows the phone
+    holding 0 layers when it really holds phone_layers. Returns the
+    planner's assignments unchanged when phone_layers <= 0 (no split)."""
+    assignments = plan.get("assignments", [])
+    if phone_layers <= 0 or total_layers <= 0:
+        return assignments
+    # Per-layer RAM from the planner's own estimate (weights share of the
+    # total; the KV/context part is small and shared, so this is a fair
+    # display estimate, not a measurement).
+    total_ram = sum(float(a.get("est_ram_gb", 0)) for a in assignments)
+    per_layer = total_ram / total_layers if total_layers else 0.0
+    # Keep the planner's device_ids / compute where they exist.
+    phone_id = "phone"
+    laptop_compute = "gpu"
+    for a in assignments:
+        if a.get("device") == "phone" and a.get("device_id"):
+            phone_id = a.get("device_id")
+        if a.get("device") == "laptop" and a.get("compute"):
+            laptop_compute = a.get("compute")
+    laptop_layers = total_layers - phone_layers
+    return [
+        {"device": "phone", "device_id": phone_id,
+         "layer_start": 0, "layer_end": phone_layers - 1,
+         "layer_count": phone_layers,
+         "est_ram_gb": round(phone_layers * per_layer, 3),
+         "compute": "cpu"},
+        {"device": "laptop", "device_id": "laptop",
+         "layer_start": phone_layers, "layer_end": total_layers - 1,
+         "layer_count": laptop_layers,
+         "est_ram_gb": round(laptop_layers * per_layer, 3),
+         "compute": laptop_compute},
+    ]
+
+
 def _healthy(port):
     try:
         with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
@@ -469,7 +508,10 @@ def do_up(args):
         "model": model_name,
         "fit": plan["fit"],
         "total_layers": plan["total_layers"],
-        "assignments": plan["assignments"],
+        # P1-1b: record the ACTUAL split (phone_layers forced onto the
+        # phone), not just the planner's. Otherwise run.json says the phone
+        # holds 0 layers for a 3B and telemetry shows laptop_only.
+        "assignments": _actual_assignments(plan, phone_layers, plan["total_layers"]),
         "ngl": ngl,
         "tensor_split": split_arg,
         "first_tokens": tokens,
@@ -493,7 +535,8 @@ def do_up(args):
     _spawn_watchdog(config, run_dir)
     print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir) + " (total " + _t() + ")")
     return {"status": "ready", "model": model_name, "fit": plan["fit"],
-            "total_layers": plan["total_layers"], "assignments": plan["assignments"],
+            "total_layers": plan["total_layers"],
+            "assignments": _actual_assignments(plan, phone_layers, plan["total_layers"]),
             "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
             "phone_vm_rss_kb": proof_kb, "phone_temp_c": temp,
             "server_port": server_port, "rpc_port": rpc_port,
