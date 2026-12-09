@@ -272,8 +272,11 @@ def do_up(args):
     # Step 1: fit gate.
     run_dir = pm.new_run_dir()
     print("run log: " + str(run_dir))
+    t0 = time.time()
+    def _t():
+        return str(round(time.time() - t0, 1)) + "s"
     plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
-    print("fit: " + plan["fit"] + " - " + plan["reason"])
+    print("fit: " + plan["fit"] + " - " + plan["reason"] + " [" + _t() + "]")
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
@@ -295,7 +298,7 @@ def do_up(args):
         except Exception:
             _fit_cached = False
         if _fit_cached:
-            print("fit-params cross-check: skipped (model unchanged)")
+            print("fit-params cross-check: skipped (model unchanged) [" + _t() + "]")
         else:
             try:
                 import re, subprocess
@@ -320,7 +323,7 @@ def do_up(args):
                     if warns:
                         print("warn: fit-params disagrees with the planner (" + "; ".join(warns) + ") - planner wins, continuing.")
                     else:
-                        print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB)")
+                        print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB) [" + _t() + "]")
                     try:
                         _st2 = model.stat()
                         _fit_cache.write_text(json.dumps({"model": str(model), "size": _st2.st_size, "mtime": _st2.st_mtime}), encoding="utf-8")
@@ -336,7 +339,7 @@ def do_up(args):
     temp = None
     if not mock:
         temp = adb.phone_temp_c(config)
-        print("phone temp: " + str(temp) + "C")
+        print("phone temp: " + str(temp) + "C [" + _t() + "]")
         if temp > config["phone"]["temp_max_c"]:
             raise TFError("TF-ORCH-004", "Phone too hot: " + str(temp) + "C (max " + str(config["phone"]["temp_max_c"]) + "C).",
                           "let the phone cool down, then retry.")
@@ -371,11 +374,11 @@ def do_up(args):
         else:
             print("starting rpc-server on the phone...")
             rpc_pid = adb.start_rpc_server(config)
-        print("rpc-server on the phone (PID " + rpc_pid + ").")
+        print("rpc-server on the phone (PID " + rpc_pid + ") [" + _t() + "].")
     # Step 7: adb forward + liveness check (a reused server must answer).
     if not mock:
         fwd = AdbForward(config, rpc_port)
-        print("adb forward: " + fwd.ensure())
+        print("adb forward: " + fwd.ensure() + " [" + _t() + "]")
         if not _rpc_port_answers(rpc_port):
             print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
             adb.shell(config, "kill " + rpc_pid)
@@ -429,9 +432,9 @@ def do_up(args):
     if args.cpu_only:
         print("cpu-only: GPU skipped; the phone gets no layers in this build (no split).")
     if not mock and not args.cpu_only:
-        print("starting llama-server: -ngl " + str(ngl) + " (all offloadable; split governs), " + str(phone_layers) + " layers to the phone. split " + str(split_arg))
+        print("starting llama-server: -ngl " + str(ngl) + " (all offloadable; split governs), " + str(phone_layers) + " layers to the phone. split " + str(split_arg) + " [" + _t() + "]")
     else:
-        print("starting llama-server: -ngl " + str(ngl) + " (laptop only).")
+        print("starting llama-server: -ngl " + str(ngl) + " (laptop only) [" + _t() + "].")
     log_path = run_dir / "llama-server.log"
     llama_pid = pm.start_llama_server(exe, server_args, log_path)
     try:
@@ -441,15 +444,15 @@ def do_up(args):
     except TFError:
         pm.stop_pid_tree(llama_pid)
         raise
-    print("llama-server healthy on :" + str(server_port))
+    print("llama-server healthy on :" + str(server_port) + " [" + _t() + "]")
     tokens = first_token(server_port)
-    print("first tokens: " + tokens)
+    print("first tokens: " + tokens + " [" + _t() + "]")
     # Self-proof: the phone holds model weights (replaces the old log-line warning).
     proof_kb = 0
     if not mock:
         proof_kb = adb.phone_rpc_rss_kb(config)
         if proof_kb > 0:
-            print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights.")
+            print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights. [" + _t() + "]")
         else:
             print("warn: phone rpc-server holds no weights yet (VmRSS 0) - check the phone log.")
     _save_run_json(run_dir, {
@@ -478,7 +481,7 @@ def do_up(args):
         "started": time.strftime("%Y-%m-%d %H:%M:%S"),
     })
     _spawn_watchdog(config, run_dir)
-    print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir))
+    print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir) + " (total " + _t() + ")")
     return {"status": "ready", "model": model_name, "fit": plan["fit"],
             "total_layers": plan["total_layers"], "assignments": plan["assignments"],
             "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
@@ -552,6 +555,20 @@ def do_status(args):
     alive = pm.pid_alive(llama_pid) if llama_pid else False
     port_listening = pm.port_in_use(server_port)
     health_ok = _healthy(server_port)
+    # P0-4: a state file that says "up" but nothing alive and nothing
+    # healthy is a stale state, not "up". Report "failed" so the dashboard
+    # and the backend stop showing green for a dead server (and Start works
+    # again instead of 409 "already up").
+    if not alive and not health_ok:
+        print("status: failed (stale state) - model " + str(state.get("model", "?")) + " since " + str(state.get("started", "?")))
+        print("llama-server PID " + str(llama_pid) + ": NOT RUNNING (stale state)")
+        print("port :" + str(server_port) + ": " + ("listening" if port_listening else "free"))
+        print("health: NOT OK")
+        return {"status": "failed", "reason": "stale state: llama-server not running and health check failed",
+                "model": state.get("model"), "started": state.get("started"),
+                "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
+                "port_listening": port_listening, "health_ok": health_ok,
+                "phone_rpc_pid": None, "phone_log_last_line": None}
     print("status: up since " + str(state.get("started", "?")) + " - model " + str(state.get("model", "?")))
     print("llama-server PID " + str(llama_pid) + ": " + ("running" if alive else "NOT RUNNING (stale state)"))
     print("port :" + str(server_port) + ": " + ("listening" if port_listening else "free"))

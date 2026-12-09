@@ -103,7 +103,8 @@
       const st = await api("/api/status");
       const job = st.job;
       if (job && job.status === "starting") { setPill("starting"); }
-      else if (st.status === "up") { setPill("up"); }
+      else if (st.status === "up" && st.health_ok) { setPill("up"); }
+      else if (st.status === "failed") { setPill("failed"); }
       else if (job && job.status === "failed") { setPill("failed"); }
       else { setPill("down"); }
       modelEl.textContent = st.model ? st.model : "";
