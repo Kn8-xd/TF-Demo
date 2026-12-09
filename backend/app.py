@@ -21,6 +21,7 @@ from config_loader import load_config
 from mock.mock_devices import get_mock_devices
 from orchestrator.cli import _quiet_lock, do_doctor, do_down, do_status, resolve_model
 from orchestrator.errors import TFError
+from contracts.models import DeviceStatus
 from planner.device_probe import probe_laptop, probe_phone
 from planner.fit_advisor import fit_model
 from backend import chat, jobs, ram, telemetry
@@ -162,9 +163,20 @@ def api_devices():
     try:
         devices.append(probe_phone().model_dump(mode="json"))
     except Exception as e:
-        # Phone unplugged / adb down: return laptop only. The dashboard shows
-        # one device; the phone error is logged server-side.
+        # P1-6: phone unplugged / adb down — return the phone as
+        # "disconnected" instead of hiding it. The dashboard can show
+        # "phone not connected" instead of silently listing one device.
+        # RAM/cores are 0 (unknown, not measured) and the error is in
+        # warnings, so the entry is honest about what it does not know.
         print("[backend] phone probe failed: " + str(e))
+        devices.append(DeviceStatus(
+            device_id="phone", type="phone", model="unknown", os="unknown",
+            total_ram_gb=0.0, free_ram_gb=0.0, usable_ram_gb=0.0,
+            cpu="unknown", cpu_cores=0,
+            connection="disconnected", transport="none",
+            last_seen_unix=int(time.time()),
+            warnings=["phone probe failed: " + str(e)],
+        ).model_dump(mode="json"))
     return devices
 
 
