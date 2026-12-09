@@ -85,8 +85,10 @@ class StartRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
-    max_tokens: int = 256
-    temperature: float = 0.7
+    # P1-4: bound the knobs. An unbounded max_tokens could ask llama-server
+    # to generate forever and block a worker; a wild temperature is a typo.
+    max_tokens: int = Field(default=256, ge=1, le=2048)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
 
 
 class FreeRamRequest(BaseModel):
