@@ -33,7 +33,9 @@ app = FastAPI(title="TetherFlow", version="0.1.0")
 
 
 def _is_mock():
-    return os.environ.get("TETHERFLOW_MOCK", "") == "1"
+    # P1-7: "2" is the fast mock (canned ready, no server). It must still
+    # read as mock here, or /api/devices would do a real probe.
+    return os.environ.get("TETHERFLOW_MOCK", "") in ("1", "2")
 
 
 def _config():

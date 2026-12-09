@@ -33,7 +33,9 @@ _cache = {"value": None, "fetched_at": 0.0, "paused": False}
 
 
 def _is_mock():
-    return os.environ.get("TETHERFLOW_MOCK", "") == "1"
+    # P1-7: "2" is the fast mock. It must still read as mock here, or
+    # /api/metrics would do a real refresh instead of the mock numbers.
+    return os.environ.get("TETHERFLOW_MOCK", "") in ("1", "2")
 
 
 def _read_run_assignments(run_dir):

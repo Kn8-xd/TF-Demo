@@ -7,6 +7,7 @@ TFError with a plain-English fix; nothing here prints a bare traceback.
 
 import argparse
 import json
+import os
 import re
 import socket
 import subprocess
@@ -331,6 +332,25 @@ def do_up(args):
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
+
+    # P1-7: fast mock (TETHERFLOW_MOCK=2). Return a canned ready dict
+    # right after the fit gate, without starting any server. The fit
+    # gate is fast (GGUF + phone caches), so the API test suite runs
+    # in seconds. Gated strictly on == "2"; "1" still does the real
+    # laptop-only start. No state file is written and no server runs,
+    # so this is test-only — never use it for a real demo.
+    if os.environ.get("TETHERFLOW_MOCK") == "2":
+        return {"status": "ready", "model": model_name, "fit": plan["fit"],
+                "total_layers": plan["total_layers"],
+                "assignments": plan.get("assignments", []),
+                "ngl": 0, "tensor_split": ["0.0,1.0"],
+                "first_tokens": "[mock] Paris.",
+                "phone_vm_rss_kb": 0, "phone_temp_c": None,
+                "server_port": config["ports"]["llama_server"],
+                "rpc_port": config["ports"]["rpc_server"],
+                "rpc_pid": 0, "llama_pid": 0,
+                "run_dir": "mock",
+                "url": "http://127.0.0.1:" + str(config["ports"]["llama_server"])}
 
     # Step 1.5: cross-check the planner with llama-fit-params (M4.25).
     # Warn-only: the planner stays authoritative. Skipped in mock mode.

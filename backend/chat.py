@@ -23,7 +23,9 @@ CHAT_URL = "http://127.0.0.1:8080/v1/chat/completions"
 
 
 def _is_mock():
-    return os.environ.get("TETHERFLOW_MOCK", "") == "1"
+    # P1-7: "2" is the fast mock. It must still read as mock here, or
+    # /api/chat would try a real llama-server call.
+    return os.environ.get("TETHERFLOW_MOCK", "") in ("1", "2")
 
 
 def _call_quiet(fn, *args):

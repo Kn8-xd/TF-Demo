@@ -1,13 +1,22 @@
 """Module 5 full test: all backend endpoints via TestClient, mock mode.
-Run from the repo root with the venv active. Sets TETHERFLOW_MOCK=1 itself.
-Plain script (not pytest). 14 checks. Needs httpx (pip install httpx).
-Note: the mock start (check 7) still starts a real laptop-only llama-server
-and loads the 3B model, so it takes ~30-60s. Poll up to 120s.
+Run from the repo root with the venv active. Plain script (not pytest).
+14 checks. Needs httpx (pip install httpx).
+Mock modes (P1-7):
+- TETHERFLOW_MOCK=2 (default): fast mock. do_up returns a canned ready
+  dict right after the fit gate, no server is started, so the whole
+  suite runs in seconds.
+- TETHERFLOW_MOCK=1: the mock start (check 7) still starts a real
+  laptop-only llama-server and loads the 3B model, so it takes ~30-60s.
+  Poll up to 120s. Run it this way once in a while to prove the real
+  start still works: $env:TETHERFLOW_MOCK="1"; python tests/test_module5.py
 Doctor runs BEFORE the start (check 6): its ports check needs 8080/50052
 free, so it must run while the stack is down.
 """
 import os
-os.environ["TETHERFLOW_MOCK"] = "1"
+# P1-7: default to the fast mock ("2") unless the caller already set
+# a mode (e.g. "1" for the real-start verification run).
+_MOCK_MODE = os.environ.get("TETHERFLOW_MOCK", "2")
+os.environ["TETHERFLOW_MOCK"] = _MOCK_MODE
 
 import sys
 import time
@@ -123,7 +132,7 @@ r = client.post("/api/chat", json={"message": "hi"})
 assert r.status_code == 503, (r.status_code, r.text)
 assert r.json().get("error") in ("TF-API-001", "TF-API-005"), r.json()
 print("12. chat when down: PASS (503 " + r.json()["error"] + ")")
-os.environ["TETHERFLOW_MOCK"] = "1"
+os.environ["TETHERFLOW_MOCK"] = _MOCK_MODE
 
 # 13. bad body -> 422
 r = client.post("/api/chat", json={})

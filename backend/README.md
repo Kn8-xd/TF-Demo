@@ -49,6 +49,15 @@ reply marked `[mock]`, start/stop run the mock orchestrator (which still
 starts a real laptop-only llama-server, so a mock start takes ~30-60s).
 No `if mock:` in response shaping; the flag only switches the data source.
 
+`TETHERFLOW_MOCK=2` (P1-7) is the fast mock, for the API test suite:
+`do_up` returns a canned `{"status": "ready", ...}` right after the fit
+gate and starts no server, so `tests/test_module5.py` runs in seconds
+instead of a minute. Devices/metrics/chat still read as mock. The test
+suite defaults to `2`; set `1` (PowerShell:
+`$env:TETHERFLOW_MOCK="1"`) to run the real laptop-only start check.
+`2` is test-only — never use it for a real demo, because no server runs
+and no state file is written.
+
 ## Files
 
 - `app.py` — routes, thin. Each endpoint is a few lines.
