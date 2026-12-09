@@ -36,6 +36,20 @@ def _is_mock():
     return os.environ.get("TETHERFLOW_MOCK", "") == "1"
 
 
+def _read_run_assignments(run_dir):
+    """Read the layer assignments for this run from run.json (written by
+    do_up, the source of truth for the run). Returns the assignments list,
+    or None if run.json is missing / unreadable / has no assignments."""
+    if not run_dir:
+        return None
+    try:
+        data = json.loads((Path(str(run_dir)) / "run.json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    assignments = data.get("assignments") if isinstance(data, dict) else None
+    return assignments if isinstance(assignments, list) else None
+
+
 def _call_quiet(fn, *args):
     """Call a do_* function (which prints CLI lines) with stdout captured,
     so the backend's server log is not flooded. Returns the dict."""
@@ -209,25 +223,31 @@ def _refresh():
         total_tokens += int(comp_tokens)
     if prompt_tokens is not None:
         total_tokens += int(prompt_tokens)
-    # Per-device layer counts + RAM from the SplitPlan (via do_fit, which
-    # returns the plan dict). Temp is None in v1 (TODO: live phone probe).
+    # Per-device layer counts + RAM from run.json (written by do_up, the
+    # source of truth for this run). Falls back to do_fit only if run.json
+    # is missing. This avoids re-running the full fit on every metrics
+    # refresh (was ~3-8s, now ~0.3s). Temp is None in v1 (TODO: live phone
+    # probe).
     per_device = []
     mode = "laptop_only"
-    try:
-        import argparse
-        plan = _call_quiet(do_fit, argparse.Namespace(model=model_name))
-        for a in plan.get("assignments", []):
-            per_device.append({
-                "device_id": a.get("device_id", a.get("device", "?")),
-                "ram_used_gb": round(float(a.get("est_ram_gb", 0)), 3),
-                "ram_peak_gb": round(float(a.get("est_ram_gb", 0)), 3),
-                "temp_c": None,  # TODO: live phone probe (see module docstring)
-                "layer_count": int(a.get("layer_count", 0)),
-            })
-            if a.get("device") == "phone" and int(a.get("layer_count", 0)) > 0:
-                mode = "split"
-    except Exception:
-        per_device = []
+    assignments = _read_run_assignments(run_dir)
+    if assignments is None:
+        try:
+            import argparse
+            plan = _call_quiet(do_fit, argparse.Namespace(model=model_name))
+            assignments = plan.get("assignments", [])
+        except Exception:
+            assignments = []
+    for a in assignments:
+        per_device.append({
+            "device_id": a.get("device_id", a.get("device", "?")),
+            "ram_used_gb": round(float(a.get("est_ram_gb", 0)), 3),
+            "ram_peak_gb": round(float(a.get("est_ram_gb", 0)), 3),
+            "temp_c": None,  # TODO: live phone probe (see module docstring)
+            "layer_count": int(a.get("layer_count", 0)),
+        })
+        if a.get("device") == "phone" and int(a.get("layer_count", 0)) > 0:
+            mode = "split"
     return {
         "schema_version": "1.0",
         "run_id": run_id,
