@@ -1,6 +1,39 @@
-"""Thin wrapper around official gguf package. Returns model info, no parsing."""
+"""Thin wrapper around official gguf package. Returns model info, no parsing.
+
+Speed (2026-12-09): GGUFReader takes ~11.6s on the 3B (measured on the
+laptop). The header is parsed once per model file and cached to
+.tetherflow-ggufcache.json keyed by (resolved path, size, mtime), so later
+fits read the cache (~0.01s) instead of re-parsing. The cache is only a
+speedup: a miss, a corrupt cache, or a changed file just re-parses.
+"""
+import json
 from pathlib import Path
 from gguf import GGUFReader
+
+_CACHE_FILE = ".tetherflow-ggufcache.json"
+
+
+def _cache_path():
+    return Path(__file__).resolve().parent.parent / _CACHE_FILE
+
+
+def _load_cache():
+    try:
+        p = _cache_path()
+        if not p.exists():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_cache(cache):
+    try:
+        _cache_path().write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:
+        pass
+
 
 def _to_py(v):
     if v is None:
@@ -81,6 +114,19 @@ def read_gguf_info(path):
         magic = fh.read(4)
     if magic != b"GGUF":
         raise ValueError(f"TF-PLAN-002: not a GGUF file (bad magic): {path}. Re-download the model.")
+    # Cache hit: same file (path + size + mtime) -> return the stored info.
+    # The cache only ever stores a successful parse, so a hit is safe.
+    key = str(p.resolve())
+    try:
+        st = p.stat()
+        entry = _load_cache().get(key)
+        if isinstance(entry, dict) and entry.get("size") == st.st_size and entry.get("mtime") == st.st_mtime:
+            info = entry.get("info")
+            if isinstance(info, dict) and info.get("block_count"):
+                return info
+    except Exception:
+        pass
+    # Cache miss: parse with GGUFReader (slow, ~11s on the 3B) and store it.
     reader = GGUFReader(str(p))
     arch = _get(reader, "general.architecture")
     arch = str(arch) if arch is not None else "llama"
@@ -113,6 +159,12 @@ def read_gguf_info(path):
     info["per_layer_gb"] = per_layer
     info["overhead_gb"] = overhead
     info["per_layer_source"] = source
+    try:
+        cache = _load_cache()
+        cache[key] = {"size": p.stat().st_size, "mtime": p.stat().st_mtime, "info": info}
+        _save_cache(cache)
+    except Exception:
+        pass
     return info
 
 if __name__ == "__main__":
