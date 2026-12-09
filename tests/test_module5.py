@@ -14,8 +14,10 @@ free, so it must run while the stack is down.
 """
 import os
 # P1-7: default to the fast mock ("2") unless the caller already set
-# a mode (e.g. "1" for the real-start verification run).
-_MOCK_MODE = os.environ.get("TETHERFLOW_MOCK", "2")
+# a mode (e.g. "1" for the real-start verification run). Use `or`
+# (not .get's default) because the shell var can linger as an empty
+# string after `$env:TETHERFLOW_MOCK=""`, and "" is not a valid mode.
+_MOCK_MODE = os.environ.get("TETHERFLOW_MOCK") or "2"
 os.environ["TETHERFLOW_MOCK"] = _MOCK_MODE
 
 import sys
