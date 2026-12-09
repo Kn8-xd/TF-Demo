@@ -58,6 +58,9 @@ def resolve_model(name):
                       "put the .gguf in " + str(models_dir) + " or pass --model 3B / 7B / 14B.")
     matches = sorted(models_dir.glob("*" + name + "*.gguf"))
     if matches:
+        # P2-3 (B11): don't silently pick one when several files match.
+        if len(matches) > 1:
+            print("note: " + str(len(matches)) + " models match '" + name + "', using " + matches[0].name + ".")
         return matches[0]
     raise TFError("TF-PLAN-001", "no model matching '" + name + "' in " + str(models_dir) + ".",
                   "put the .gguf in " + str(models_dir) + " or check the name.")
@@ -594,8 +597,12 @@ def do_down(args):
         print("down --force: killing every llama-server by image name.")
         pm.stop_llama_servers_by_image()
     elif state and state.get("llama_pid"):
-        pm.stop_pid_tree(state["llama_pid"])
-        print("stopped llama-server (PID " + str(state["llama_pid"]) + ").")
+        # P2-3 (B7): don't claim we stopped it when it was already gone.
+        if pm.pid_alive(state["llama_pid"]):
+            pm.stop_pid_tree(state["llama_pid"])
+            print("stopped llama-server (PID " + str(state["llama_pid"]) + ").")
+        else:
+            print("llama-server already stopped (PID " + str(state["llama_pid"]) + ").")
     if adb.device_present(config):
         pid = adb.pidof(config, "rpc-server")
         if pid:

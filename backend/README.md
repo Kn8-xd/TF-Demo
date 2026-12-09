@@ -29,7 +29,7 @@ Binds `127.0.0.1` only (never `0.0.0.0`). Dashboard placeholder at
 | POST | `/api/start` | Start the stack in the background. Returns `202` + `job_id` at once; poll `/api/status` for `ready`/`failed`. Body `{"model", "cpu_only", "tensor_split"}`. Second start while one runs, or while already up, is `409 TF-API-002`. |
 | POST | `/api/stop` | Stop the stack (`do_down`). Returns `{"status": "down", ...}`. |
 | GET | `/api/doctor` | The 10 doctor checks (`passed`/`failed`/`total`). |
-| GET | `/api/metrics` | Cached `Metrics` (1s cache, never hits llama-server more than once/sec). |
+| GET | `/api/metrics` | Cached `Metrics` (1s cache, never hits llama-server more than once/sec). Note: `mode` is only meaningful when `status == "running"` — a stopped stack reports `laptop_only` with `status: "down"`, which means nothing. |
 | POST | `/api/chat` | Chat proxy to llama-server `/v1/chat/completions`. Body `{"message", "max_tokens", "temperature"}`. Returns `{"reply", "tokens", "elapsed_ms"}`. Stack down is `503 TF-API-001`. |
 | POST | `/api/free-ram` | List (dry-run) or close allowlisted apps. Body `{"dry_run": true}` (default). Same allowlist as `free_ram.ps1`. |
 
