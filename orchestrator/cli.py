@@ -10,6 +10,7 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -26,6 +27,14 @@ from planner.fit_advisor import fit_model  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
+
+# P0-5: one shared lock for the backend's _call_quiet helpers. They capture
+# stdout with contextlib.redirect_stdout, which swaps the process-wide
+# sys.stdout (not thread-local). Without this lock, two requests running at
+# once (dashboard polling /api/status while a chat or metrics call runs)
+# can leak prints to the real stdout or leave it pointing at a closed
+# buffer. Every backend _call_quiet wraps its redirect in `with _quiet_lock:`.
+_quiet_lock = threading.Lock()
 
 
 def _config():

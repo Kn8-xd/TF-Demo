@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config_loader import load_config
 from mock.mock_devices import get_mock_devices
-from orchestrator.cli import do_doctor, do_down, do_status, resolve_model
+from orchestrator.cli import _quiet_lock, do_doctor, do_down, do_status, resolve_model
 from orchestrator.errors import TFError
 from planner.device_probe import probe_laptop, probe_phone
 from planner.fit_advisor import fit_model
@@ -48,7 +48,9 @@ def _call_quiet(fn, *args):
     """Run an orchestrator do_* that prints CLI lines, capturing stdout so the
     server log is not flooded. Returns the dict it returns."""
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    # P0-5: redirect_stdout swaps the process-wide sys.stdout, so serialise
+    # concurrent calls with the shared lock or prints leak between requests.
+    with _quiet_lock, contextlib.redirect_stdout(buf):
         return fn(*args)
 
 

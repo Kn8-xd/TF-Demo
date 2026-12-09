@@ -26,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchestrator.cli import do_fit, do_status  # noqa: E402
+from orchestrator.cli import _quiet_lock, do_fit, do_status  # noqa: E402
 
 CACHE_TTL_S = 1.0
 _cache = {"value": None, "fetched_at": 0.0, "paused": False}
@@ -40,7 +40,9 @@ def _call_quiet(fn, *args):
     """Call a do_* function (which prints CLI lines) with stdout captured,
     so the backend's server log is not flooded. Returns the dict."""
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    # P0-5: redirect_stdout swaps the process-wide sys.stdout, so serialise
+    # concurrent calls with the shared lock or prints leak between requests.
+    with _quiet_lock, contextlib.redirect_stdout(buf):
         return fn(*args)
 
 

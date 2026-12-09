@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchestrator.cli import do_status
+from orchestrator.cli import _quiet_lock, do_status
 from orchestrator.errors import TFError
 
 CHAT_URL = "http://127.0.0.1:8080/v1/chat/completions"
@@ -28,7 +28,9 @@ def _is_mock():
 
 def _call_quiet(fn, *args):
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    # P0-5: redirect_stdout swaps the process-wide sys.stdout, so serialise
+    # concurrent calls with the shared lock or prints leak between requests.
+    with _quiet_lock, contextlib.redirect_stdout(buf):
         return fn(*args)
 
 

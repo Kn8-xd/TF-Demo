@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 
-from orchestrator.cli import do_status, do_up
+from orchestrator.cli import _quiet_lock, do_status, do_up
 from orchestrator.errors import TFError
 
 _lock = threading.Lock()
@@ -19,7 +19,10 @@ _job = None  # the current (or last) start job dict, or None
 
 def _call_quiet(fn, *args):
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    # P0-5: redirect_stdout swaps the process-wide sys.stdout, so serialise
+    # concurrent calls with the shared lock or prints leak between requests.
+    # (This is the shared _quiet_lock, not this file's job-state _lock.)
+    with _quiet_lock, contextlib.redirect_stdout(buf):
         return fn(*args)
 
 
