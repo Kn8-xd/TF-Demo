@@ -46,36 +46,30 @@ def _plan_dict(plan):
 
 
 def resolve_model(name):
+    """Any .gguf in models/ or a registered folder, by exact filename
+    or substring (3B still works)."""
+    from orchestrator import model_registry
     config = _config()
+    found = model_registry.find_model(config, name)
+    if found is not None:
+        return found
     models_dir = REPO_ROOT / config["paths"]["models_dir"]
-    if name.lower().endswith(".gguf"):
-        p = models_dir / name
-        if p.exists():
-            return p
-        raise TFError("TF-PLAN-001", "model file not found: " + str(p),
-                      "put the .gguf in " + str(models_dir) + " or pass --model 3B / 7B / 14B.")
-    matches = sorted(models_dir.glob("*" + name + "*.gguf"))
-    if not matches and os.environ.get("TETHERFLOW_MOCK") in ("1", "2"):
+    if os.environ.get("TETHERFLOW_MOCK") in ("1", "2"):
         # Hermetic mock (Batch H): synthetic path, fit_model fakes the rest.
         return models_dir / ("Qwen2.5-" + name.upper() + "-Instruct-Q4_K_M.gguf")
-    if matches:
-        # P2-3 (B11): don't silently pick one when several files match.
-        if len(matches) > 1:
-            print("note: " + str(len(matches)) + " models match '" + name + "', using " + matches[0].name + ".")
-        return matches[0]
-    raise TFError("TF-PLAN-001", "no model matching '" + name + "' in " + str(models_dir) + ".",
-                  "put the .gguf in " + str(models_dir) + " or check the name.")
+    raise TFError("TF-PLAN-001", "no model matching '" + name + "' in models/ or registered folders.",
+                  "put the .gguf in " + str(models_dir) + ", or add its folder: "
+                  "python tetherflow.py models --add <folder>")
 
 
 def first_model():
-    """First .gguf in models/ (doctor uses this, never a hardcoded name)."""
-    config = _config()
-    models_dir = REPO_ROOT / config["paths"]["models_dir"]
-    matches = sorted(models_dir.glob("*.gguf"))
+    """First .gguf anywhere registered (doctor uses this)."""
+    from orchestrator import model_registry
+    matches = model_registry.all_model_files(_config())
     if matches:
         return matches[0]
-    raise TFError("TF-PLAN-001", "no .gguf model in " + str(models_dir) + ".",
-                  "put a model file in " + str(models_dir) + ".")
+    raise TFError("TF-PLAN-001", "no .gguf model in models/ or registered folders.",
+                  "add a folder: python tetherflow.py models --add <folder>")
 
 
 def _local_android_binaries(config):
@@ -1178,6 +1172,31 @@ def do_bench(args):
     return record
 
 
+def cmd_models(args):
+    """List every model TetherFlow can see; --add/--remove folders."""
+    from orchestrator import model_registry
+    config = _config()
+    if getattr(args, "add", None):
+        try:
+            folder, count = model_registry.add_dir(args.add)
+        except ValueError as e:
+            raise TFError("TF-PLAN-005", str(e), "pass an existing folder path.")
+        print("added folder: " + str(folder) + " (" + str(count) + " .gguf files)")
+    if getattr(args, "remove", None):
+        model_registry.remove_dir(args.remove)
+        print("removed folder: " + str(args.remove))
+    dirs = model_registry.search_dirs(config)
+    print("searching: " + ", ".join(str(d) for d in dirs))
+    files = model_registry.all_model_files(config)
+    if not files:
+        print("no .gguf models found. Add a folder: python tetherflow.py models --add <folder>")
+        return 0
+    for f in files:
+        print("  " + f.name + "  (" + str(round(f.stat().st_size / 1024 ** 3, 2)) +
+              " GB, in " + str(f.parent) + ")")
+    return 0
+
+
 def cmd_bench(args):
     do_bench(args)
     return 0
@@ -1209,6 +1228,10 @@ def main(argv=None):
     p_doctor.add_argument("--model", default=None, help="Model to fit-check (default: first .gguf in models/).")
     p_doctor.set_defaults(func=cmd_doctor)
 
+    p_models = sub.add_parser("models", help="List models; --add/--remove model folders.")
+    p_models.add_argument("--add", default=None, help="Register a folder containing .gguf files.")
+    p_models.add_argument("--remove", default=None, help="Unregister a model folder.")
+    p_models.set_defaults(func=cmd_models)
     p_bench = sub.add_parser("bench", help="Benchmark the running stack (fixed prompts, JSON evidence).")
     p_bench.add_argument("--max-tokens", type=int, default=128)
     p_bench.set_defaults(func=cmd_bench)

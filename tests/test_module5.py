@@ -152,4 +152,21 @@ assert r.status_code == 403 and r.json()["error"] == "TF-API-006"
 assert client.get("/docs").status_code == 404
 ok("bounds + origin guard + docs off")
 
+# 15. model folders: browse + add any folder of .gguf files
+import tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    fake = Path(tmp) / "My Custom Model (Q4).gguf"
+    fake.write_bytes(b"GGUF" + b"\0" * 100)
+    r = client.get("/api/folders", params={"path": tmp})
+    assert r.status_code == 200 and r.json()["gguf_count"] == 1, r.text
+    r = client.post("/api/models/folder", json={"folder": tmp})
+    assert r.status_code == 200 and r.json()["gguf_count"] == 1, r.text
+    files = [m["file"] for m in client.get("/api/models").json()]
+    assert "My Custom Model (Q4).gguf" in files, files
+    r = client.post("/api/models/folder", json={"folder": tmp + "/nope"})
+    assert r.status_code == 400 and r.json()["error"] == "TF-API-007"
+    from orchestrator import model_registry
+    model_registry.remove_dir(tmp)
+ok("model folder browse + add + list")
+
 print("test_module5: ALL " + str(checks) + " PASS")

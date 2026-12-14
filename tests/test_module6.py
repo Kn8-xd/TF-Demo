@@ -34,8 +34,9 @@ ok("no external resources (offline-safe)")
 
 # Demo-critical controls exist.
 for element_id in ("btnStart", "btnStop", "btnDemo", "btnPresenter",
-                   "btnStopGen", "staleBanner", "modelSeg", "chatInput",
-                   "pQuestion", "btnPStart", "btnPStop"):
+                   "btnStopGen", "staleBanner", "chatInput",
+                   "pQuestion", "btnPStart", "btnPStop", "modelSelect",
+                   "btnAddFolder", "folderOverlay", "folderList", "btnFolderUse"):
     assert 'id="' + element_id + '"' in html, element_id
 ok("demo controls present")
 

@@ -110,6 +110,32 @@
     font-family:var(--mono); font-size:13px; font-weight:800; letter-spacing:.08em;
     color:var(--ink2); transition:color .2s}
   .seg button.on{color:var(--accent-ink)}
+  .model-pick{display:flex; gap:0}
+  .model-select{appearance:none; -webkit-appearance:none; background:var(--surface);
+    border:1px solid var(--line); color:var(--ink); font-family:var(--mono);
+    font-size:13px; font-weight:700; letter-spacing:.02em; padding:12px 38px 12px 16px;
+    max-width:min(420px,72vw); cursor:pointer;
+    background-image:linear-gradient(45deg,transparent 49%,var(--ink2) 50%),linear-gradient(-45deg,transparent 49%,var(--ink2) 50%);
+    background-position:calc(100% - 20px) 55%,calc(100% - 14px) 55%;
+    background-size:6px 6px; background-repeat:no-repeat}
+  .model-select:hover{border-color:var(--ink2)}
+  .model-select option{background:var(--surface); color:var(--ink)}
+  .btn.add-folder{border-left:0; padding:13px 16px}
+  .folder-box{position:relative; max-width:620px; margin:10vh auto 0; background:var(--surface);
+    border:1px solid var(--line); box-shadow:0 30px 80px rgba(0,0,0,.5);
+    overflow:hidden; animation:pop .26s var(--ease)}
+  .folder-head{display:flex; align-items:center; gap:10px; padding:16px 18px; border-bottom:1px solid var(--line)}
+  .folder-head strong{font-family:var(--mono); font-size:13px; letter-spacing:.1em; text-transform:uppercase}
+  .folder-path{flex:1; font-family:var(--mono); font-size:12px; color:var(--ink2);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left}
+  .folder-list{max-height:320px; overflow-y:auto; padding:7px}
+  .folder-item{display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0;
+    background:transparent; padding:11px 13px; font-size:14px; font-weight:600; color:var(--ink)}
+  .folder-item:hover{background:var(--accent); color:var(--accent-ink)}
+  .folder-item .sub{margin-left:auto; font-family:var(--mono); font-size:11px; color:var(--ink3)}
+  .folder-item:hover .sub{color:var(--accent-ink)}
+  .folder-foot{display:flex; align-items:center; gap:12px; padding:14px 18px; border-top:1px solid var(--line)}
+  .folder-foot .hint{font-family:var(--mono); font-size:11px; color:var(--ink3)}
   .btn{position:relative; overflow:hidden; padding:13px 26px; border:1px solid var(--line);
     background:var(--surface); font-family:var(--mono); font-size:13px; font-weight:800;
     letter-spacing:.1em; text-transform:uppercase;
@@ -413,11 +439,11 @@
       <h1 class="title"><span id="titleTether">Tether</span><span class="flow" id="titleFlow">Flow</span></h1>
       <p class="hero-sub" id="heroSub">Your <b>laptop</b> cannot hold this model. Your <span class="o">phone</span>, sitting on the desk, holds the rest — layers compute on both, tokens cross the cable. <b>No cloud. No root. No app.</b></p>
       <div class="controls">
-        <div class="seg" id="modelSeg" role="group" aria-label="Model to start">
-          <div class="thumb" id="segThumb"></div>
-          <button type="button" data-model="3B" class="on" aria-pressed="true">3B<span class="fit-dot" data-fit="3B"></span></button>
-          <button type="button" data-model="7B" aria-pressed="false">7B<span class="fit-dot" data-fit="7B"></span></button>
-          <button type="button" data-model="14B" aria-pressed="false">14B<span class="fit-dot" data-fit="14B"></span></button>
+        <div class="model-pick">
+          <select class="model-select" id="modelSelect" aria-label="Model to start">
+            <option value="3B">3B</option>
+          </select>
+          <button class="btn add-folder" id="btnAddFolder" type="button" title="Add a folder of .gguf models from anywhere on disk">+ Folder</button>
         </div>
         <button class="btn primary" id="btnStart" type="button">Start</button>
         <button class="btn" id="btnStop" type="button">Stop</button>
@@ -562,6 +588,22 @@
   </div>
 </div>
 
+<div class="overlay" id="folderOverlay" role="dialog" aria-label="Add model folder">
+  <div class="palette-back" id="folderBack"></div>
+  <div class="folder-box">
+    <div class="folder-head">
+      <strong>Add model folder</strong>
+      <span class="folder-path" id="folderPath">pick a drive</span>
+      <button class="btn" id="btnFolderUp" type="button">Up</button>
+    </div>
+    <div class="folder-list" id="folderList"></div>
+    <div class="folder-foot">
+      <span class="hint" id="folderHint">Any .gguf in the folder joins the dropdown. Nothing is copied.</span>
+      <button class="btn primary" id="btnFolderUse" type="button" style="margin-left:auto">Use this folder</button>
+    </div>
+  </div>
+</div>
+
 <div class="overlay" id="presenterOverlay" role="dialog" aria-label="Presenter mode">
   <div class="presenter">
     <div class="p-top">
@@ -666,44 +708,100 @@
     log("Theme: <b>" + (cur === "paper" ? "Ink" : "Paper") + "</b>");
   });
 
-  /* ---------- model segmented control ---------- */
-  function moveThumb(){
-    const on = document.querySelector("#modelSeg button.on");
-    const thumb = $("segThumb");
-    if (!on || !thumb) return;
-    thumb.style.left = on.offsetLeft + "px";
-    thumb.style.width = on.offsetWidth + "px";
-  }
+  /* ---------- model dropdown (any .gguf, any folder) ---------- */
+  let modelFiles = [];
   function selectModel(m, announce){
     selectedModel = m;
-    document.querySelectorAll("#modelSeg button").forEach((b) => {
-      b.classList.toggle("on", b.dataset.model === m);
-      b.setAttribute("aria-pressed", b.dataset.model === m ? "true" : "false");
-    });
-    moveThumb();
+    const sel = $("modelSelect");
+    if (sel && [...sel.options].some((o) => o.value === m)) sel.value = m;
     try { localStorage.setItem("tf-model", m); } catch (_) {}
     if (typeof ACTIONS !== "undefined" && ACTIONS[0]) ACTIONS[0].sub = m;
     if (announce) log("Model to start: <b>" + esc(m) + "</b>");
     refreshFit();
   }
-  async function refreshModelBadges(){
+  async function refreshModelList(){
     try {
       const models = await api("/api/models");
-      for (const key of ["3B", "7B", "14B"]){
-        const dot = document.querySelector('.fit-dot[data-fit="' + key + '"]');
-        if (!dot) continue;
-        const found = (models || []).find((x) => (x.file || "").includes(key));
-        dot.className = "fit-dot" + (!found ? "" : found.fit === "does_not_fit" ? " bad" : " ok");
-        dot.title = !found ? key + " not downloaded"
-          : key + ": " + found.fit + " (" + found.size_gb + " GB)";
+      modelFiles = models || [];
+      const sel = $("modelSelect");
+      const keep = selectedModel;
+      sel.innerHTML = "";
+      if (!modelFiles.length){
+        const o = document.createElement("option");
+        o.value = "3B"; o.textContent = "No models found — add a folder";
+        sel.appendChild(o);
+        return;
       }
-    } catch (_) { /* badges are decoration */ }
+      for (const m of modelFiles){
+        const o = document.createElement("option");
+        o.value = m.file;
+        const dot = m.fit === "does_not_fit" ? "✕ " : m.fit === "unknown" ? "? " : "● ";
+        o.textContent = dot + m.file + " · " + m.size_gb + " GB";
+        o.title = (m.folder || "") + " — " + (m.reason || m.fit || "");
+        sel.appendChild(o);
+      }
+      const match = modelFiles.find((m) => m.file === keep)
+        || modelFiles.find((m) => (m.file || "").includes(keep))
+        || modelFiles[0];
+      if (match && match.file !== keep) selectModel(match.file, false);
+      else sel.value = keep;
+    } catch (_) { /* list is decoration until start */ }
   }
-  $("modelSeg").addEventListener("click", (e) => {
-    const b = e.target.closest("button[data-model]");
-    if (b) selectModel(b.dataset.model, true);
+  $("modelSelect").addEventListener("change", (e) => selectModel(e.target.value, true));
+
+  /* ---------- add-folder browser ---------- */
+  let folderHere = "", folderParent = null, folderCount = 0;
+  async function browseFolder(path){
+    try {
+      const data = await api("/api/folders?path=" + encodeURIComponent(path || ""));
+      folderHere = data.path || "";
+      folderParent = data.parent;
+      folderCount = data.gguf_count || 0;
+      $("folderPath").textContent = folderHere || "pick a drive";
+      $("btnFolderUp").disabled = folderParent === null;
+      $("btnFolderUse").disabled = !folderHere;
+      $("folderHint").textContent = folderHere
+        ? folderCount + " .gguf file(s) in this folder. Nothing is copied."
+        : "Any .gguf in the folder joins the dropdown. Nothing is copied.";
+      const list = $("folderList");
+      list.innerHTML = "";
+      if (!data.entries.length){
+        list.innerHTML = '<div class="none" style="padding:16px;color:var(--ink2)">No subfolders here.</div>';
+      }
+      for (const e of data.entries){
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "folder-item";
+        b.innerHTML = "<span>" + esc(e.name) + "</span>" +
+          (e.gguf_count ? '<span class="sub">' + e.gguf_count + " .gguf</span>" : "");
+        b.addEventListener("click", () => browseFolder(e.path));
+        list.appendChild(b);
+      }
+    } catch (err) {
+      log("Folder browse failed: " + esc(err.message || err), "err");
+    }
+  }
+  function openFolderPicker(){
+    $("folderOverlay").classList.add("open");
+    browseFolder("");
+  }
+  function closeFolderPicker(){ $("folderOverlay").classList.remove("open"); }
+  $("btnAddFolder").addEventListener("click", openFolderPicker);
+  $("folderBack").addEventListener("click", closeFolderPicker);
+  $("btnFolderUp").addEventListener("click", () => browseFolder(folderParent || ""));
+  $("btnFolderUse").addEventListener("click", async () => {
+    if (!folderHere) return;
+    try {
+      const r = await api("/api/models/folder", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({folder: folderHere}),
+      });
+      log("Folder added: <b>" + esc(r.folder) + "</b> (" + r.gguf_count + " models)", "ok");
+      closeFolderPicker();
+      await refreshModelList();
+    } catch (err) {
+      log("Add folder failed: " + esc(err.message || err), "err");
+    }
   });
-  window.addEventListener("resize", () => { moveThumb(); drawChart(); });
 
   /* ---------- status ---------- */
   function setStatus(status){
@@ -1365,9 +1463,12 @@
   const ACTIONS = [
     { label: "Start the stack", sub: selectedModel, keys: "start up run launch", run: () => doStart() },
     { label: "Stop the stack", sub: "", keys: "stop down kill", run: () => doStop() },
-    { label: "Use model 3B", sub: "fast test", keys: "model 3b small", run: () => selectModel("3B", true) },
-    { label: "Use model 7B", sub: "portability", keys: "model 7b medium", run: () => selectModel("7B", true) },
-    { label: "Use model 14B", sub: "the demo", keys: "model 14b large demo", run: () => selectModel("14B", true) },
+    { label: "Add model folder", sub: "any .gguf on disk", keys: "model folder add browse gguf", run: () => openFolderPicker() },
+    { label: "Next model", sub: "cycle dropdown", keys: "model next cycle switch", run: () => {
+        if (!modelFiles.length) return;
+        const i = modelFiles.findIndex((m) => m.file === selectedModel);
+        selectModel(modelFiles[(i + 1) % modelFiles.length].file, true);
+      } },
     { label: "Check health", sub: "10 checks", keys: "doctor health check", run: () => doDoctor() },
     { label: "Check fit", sub: "will it fit", keys: "fit ram memory plan", run: () => doFit() },
     { label: "Free RAM", sub: "dry run first", keys: "free ram close apps memory", run: () => doRam() },
@@ -1435,8 +1536,9 @@
     $("demoLbl").textContent = DEMO_SAFE ? "Demo-safe ✓" : "Demo-safe";
     if (DEMO_SAFE){
       setTheme("ink");
-      selectModel("14B", false);
-      log("<b>Demo-safe on:</b> effects off, Ink theme, 14B selected.", "ok");
+      const demo = modelFiles.find((m) => (m.file || "").includes("14B"));
+      if (demo) selectModel(demo.file, false);
+      log("<b>Demo-safe on:</b> effects off, Ink theme" + (demo ? ", 14B selected" : "") + ".", "ok");
     } else {
       log("Demo-safe off — effects back.", "act");
     }
@@ -1451,15 +1553,13 @@
 
   renderLayerMap(0, 0, false);
   drawChart();
-  moveThumb();
-  setTimeout(moveThumb, 60);
   log("Ready. Preflight is checking your setup — press <b>Start</b> when it is green.");
   try {
     const savedModel = localStorage.getItem("tf-model");
     if (savedModel && savedModel !== selectedModel) selectModel(savedModel, false);
   } catch (_) {}
   refreshStatus(); refreshMetrics(); refreshDevices(); refreshFit(); refreshDoctor();
-  refreshModelBadges();
+  refreshModelList();
   setInterval(guarded("status", refreshStatus), 1500);
   setInterval(guarded("metrics", refreshMetrics), 1000);
   setInterval(guarded("devices", refreshDevices), 4000);
@@ -1468,7 +1568,7 @@
   // and the tool buttons still refresh on demand.
   setInterval(() => { if (currentStatus !== "up" && !generating) guarded("doctor", refreshDoctor)(); }, 20000);
   setInterval(() => { if (currentStatus !== "up" && !generating) guarded("fit", refreshFit)(); }, 20000);
-  setInterval(() => { if (currentStatus !== "up") refreshModelBadges(); }, 30000);
+  setInterval(() => { if (currentStatus !== "up") refreshModelList(); }, 30000);
 
   /* ============================================================
      Effect modules (React Bits-inspired, vanilla, offline-safe).

@@ -124,7 +124,7 @@ def _tf_error_response(e):
     return status, {"error": code, "message": e.message, "fix": e.fix}
 
 
-MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._\- ]{0,63}$"
+MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._\- ()+]{0,127}$"
 
 
 class StartRequest(BaseModel):
@@ -382,15 +382,12 @@ def api_metrics():
 
 @app.get("/api/models")
 def api_models():
-    """GGUF files in models/ with size + fit verdict (cached 30s)."""
+    """Every GGUF in models/ + registered folders, size + fit (30s cache)."""
     def _list():
-        try:
-            models_dir = REPO_ROOT / _config()["paths"]["models_dir"]
-        except Exception:
-            models_dir = REPO_ROOT / "models"
+        from orchestrator import model_registry
         out = []
-        for f in sorted(models_dir.glob("*.gguf")) if models_dir.is_dir() else []:
-            entry = {"file": f.name,
+        for f in model_registry.all_model_files(_config()):
+            entry = {"file": f.name, "folder": str(f.parent),
                      "size_gb": round(f.stat().st_size / 1024 ** 3, 2),
                      "size_bytes": f.stat().st_size}
             try:
@@ -405,6 +402,69 @@ def api_models():
             out.append(entry)
         return out
     return _cached("models", 30.0, _list)
+
+
+class FolderRequest(BaseModel):
+    folder: str = Field(min_length=1, max_length=512)
+
+
+@app.post("/api/models/folder")
+def api_add_model_folder(req: FolderRequest):
+    """Register a folder of .gguf files from anywhere on disk."""
+    from orchestrator import model_registry
+    try:
+        folder, count = model_registry.add_dir(req.folder)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={
+            "error": "TF-API-007", "message": str(e),
+            "fix": "pick an existing folder that contains .gguf files."})
+    _clear_caches()
+    return {"folder": str(folder), "gguf_count": count,
+            "dirs": [str(d) for d in model_registry.search_dirs(_config())]}
+
+
+@app.get("/api/folders")
+def api_browse_folders(path: str = ""):
+    """Local folder browser for the Add-folder picker. Localhost-only
+    backend (trusted-host + origin guards); lists subfolders and how
+    many .gguf files each holds. Empty path = drive roots / home."""
+    import os
+    import string
+    if not path:
+        roots = []
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                drive = letter + ":\\"
+                if Path(drive).exists():
+                    roots.append({"name": drive, "path": drive, "gguf_count": 0})
+        else:
+            roots.append({"name": str(Path.home()), "path": str(Path.home()), "gguf_count": 0})
+            roots.append({"name": "/", "path": "/", "gguf_count": 0})
+        return {"path": "", "parent": None, "entries": roots}
+    here = Path(path).expanduser()
+    if not here.is_dir():
+        return JSONResponse(status_code=400, content={
+            "error": "TF-API-007", "message": "not a folder: " + path,
+            "fix": "pick a folder from the list."})
+    entries = []
+    try:
+        children = sorted((c for c in here.iterdir() if c.is_dir()),
+                          key=lambda c: c.name.lower())
+    except OSError:
+        children = []
+    for child in children[:200]:
+        try:
+            count = len(list(child.glob("*.gguf")))
+        except OSError:
+            count = 0
+        entries.append({"name": child.name, "path": str(child), "gguf_count": count})
+    parent = str(here.parent) if here.parent != here else ""
+    try:
+        here_count = len(list(here.glob("*.gguf")))
+    except OSError:
+        here_count = 0
+    return {"path": str(here), "parent": parent, "gguf_count": here_count,
+            "entries": entries}
 
 
 @app.get("/api/preflight")
