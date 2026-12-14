@@ -74,16 +74,47 @@ app.add_middleware(TrustedHostMiddleware,
 
 @app.middleware("http")
 async def _origin_guard(request: Request, call_next):
+    # Exact origin match. Prefix matching let http://127.0.0.1.evil.com
+    # and http://127.0.0.1@evil.com drive stop/reset/free-ram from any
+    # website (audit2 critical). Missing Origin = local process/curl,
+    # which already has user privileges: accepted local trust model.
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         origin = request.headers.get("origin")
-        if origin and not (origin.startswith("http://127.0.0.1")
-                           or origin.startswith("http://localhost")):
-            return JSONResponse(status_code=403, content={
-                "error": "TF-API-006",
-                "message": "cross-origin request refused.",
-                "fix": "use the TetherFlow dashboard on 127.0.0.1:8000.",
-            })
+        if origin:
+            from urllib.parse import urlparse
+            parsed = urlparse(origin)
+            ok = (parsed.scheme == "http"
+                  and parsed.hostname in ("127.0.0.1", "localhost")
+                  and parsed.port in (None, 8000))
+            if not ok:
+                return JSONResponse(status_code=403, content={
+                    "error": "TF-API-006",
+                    "message": "cross-origin request refused.",
+                    "fix": "use the TetherFlow dashboard on 127.0.0.1:8000.",
+                })
+        # Body size cap: a 500MB JSON body must not spike RAM on a
+        # RAM-starved demo laptop (audit2).
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > 512 * 1024:
+            return JSONResponse(status_code=413, content={
+                "error": "TF-API-009", "message": "request body too large.",
+                "fix": "keep chat history and prompts reasonable."})
     return await call_next(request)
+
+
+from fastapi.exceptions import RequestValidationError
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_shape(request: Request, exc: RequestValidationError):
+    # Same {error,message,fix} shape as everything else (audit2).
+    first = (exc.errors() or [{}])[0]
+    where = ".".join(str(x) for x in first.get("loc", []))
+    return JSONResponse(status_code=422, content={
+        "error": "TF-API-010",
+        "message": "invalid request" + (": " + where if where else "") + ".",
+        "fix": "check the values and retry.",
+    })
 
 
 @app.exception_handler(Exception)
@@ -92,13 +123,27 @@ async def _unexpected(request: Request, exc: Exception):
     # the dashboard renders, never a bare 500 detail.
     return JSONResponse(status_code=500, content={
         "error": "TF-API-000",
-        "message": "unexpected backend error: " + str(exc),
+        "message": "unexpected backend error (see server log).",
         "fix": "paste the server log when reporting this.",
     })
 
 
+_config_cache = {"mtime": None, "value": None}
+
+
 def _config():
-    return load_config(str(CONFIG_PATH))
+    # Re-parsing+validating toml per call (per model in a loop) was
+    # pure waste; cache by mtime (audit2).
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = None
+    if _config_cache["value"] is not None and _config_cache["mtime"] == mtime:
+        return _config_cache["value"]
+    value = load_config(str(CONFIG_PATH))
+    _config_cache["mtime"] = mtime
+    _config_cache["value"] = value
+    return value
 
 
 def _default_ctx():
@@ -133,6 +178,14 @@ class StartRequest(BaseModel):
     tensor_split: str | None = Field(
         default=None, max_length=16, pattern=r"^\d+(\.\d+)?,\d+(\.\d+)?$")
 
+    @model_validator(mode="after")
+    def _split_range(self):
+        if self.tensor_split:
+            a, b = (float(x) for x in self.tensor_split.split(","))
+            if not (0 < a < 1 and 0 < b < 1 and abs(a + b - 1.0) < 0.01):
+                raise ValueError("tensor_split fractions must be in (0,1) and sum to 1")
+        return self
+
 
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
@@ -150,6 +203,9 @@ class ChatRequest(BaseModel):
     def _need_message_or_history(self):
         if not self.message and not self.messages:
             raise ValueError("message or messages is required")
+        total = len(self.message or "") + sum(len(m.content) for m in self.messages or [])
+        if total > 16000:
+            raise ValueError("total prompt too long (max 16000 chars)")
         return self
 
 
@@ -178,16 +234,28 @@ def _fit_plan(model_name, ctx):
 # Small TTL caches: dashboard polls hard; doctor (~5.5s) and fit
 # (~2.2s) must not re-run on every poll (audit speed table).
 _caches = {}
+_cache_locks = {}
+_cache_locks_guard = __import__("threading").Lock()
 
 
 def _cached(key, ttl, fn):
+    # Single-flight per key: at TTL expiry N tabs used to each run
+    # doctor/fit/devices concurrently (audit2). TTLs are >= the
+    # dashboard poll intervals so caches actually cache.
     now = time.time()
     hit = _caches.get(key)
     if hit and (now - hit[0]) < ttl:
         return hit[1]
-    value = fn()
-    _caches[key] = (now, value)
-    return value
+    with _cache_locks_guard:
+        lock = _cache_locks.setdefault(key, __import__("threading").Lock())
+    with lock:
+        now = time.time()
+        hit = _caches.get(key)
+        if hit and (now - hit[0]) < ttl:
+            return hit[1]
+        value = fn()
+        _caches[key] = (now, value)
+        return value
 
 
 def _clear_caches():
@@ -246,7 +314,7 @@ def _devices():
 @app.get("/api/devices")
 def api_devices():
     try:
-        return _cached("devices", 2.0, _devices)
+        return _cached("devices", 5.0, _devices)
     except Exception as e:
         return JSONResponse(status_code=503, content={
             "error": "TF-API-004", "message": "laptop probe failed: " + str(e),
@@ -263,7 +331,7 @@ def api_fit(model: str = "3B", ctx: int | None = None):
             "message": "model or ctx out of range.",
             "fix": "ctx must be 256-32768; model is a name like 3B or a .gguf file."})
     try:
-        return _cached(("fit", model, ctx), 10.0, lambda: _fit_plan(model, ctx))
+        return _cached(("fit", model, ctx), 25.0, lambda: _fit_plan(model, ctx))
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
@@ -301,6 +369,13 @@ def api_stop():
 def api_reset():
     """One-click demo recovery between judge groups: stop whatever is
     running (errors ignored), clear job + caches."""
+    job = jobs.get_job()
+    if job and job.get("status") == "starting":
+        # Reset-during-start used to corrupt job + stack state.
+        return JSONResponse(status_code=409, content={
+            "error": "TF-API-002",
+            "message": "A start is in progress. Wait for it to finish, then reset.",
+            "fix": "If the start is stuck, run: python tetherflow.py down --force"})
     try:
         call_quiet(do_down, argparse.Namespace(force=True))
     except Exception:
@@ -369,7 +444,7 @@ def api_free_ram(req: FreeRamRequest):
 @app.get("/api/doctor")
 def api_doctor():
     try:
-        return _cached("doctor", 10.0, lambda: call_quiet(do_doctor, None))
+        return _cached("doctor", 25.0, lambda: call_quiet(do_doctor, None))
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
@@ -391,7 +466,7 @@ def api_models():
                      "size_gb": round(f.stat().st_size / 1024 ** 3, 2),
                      "size_bytes": f.stat().st_size}
             try:
-                plan = _cached(("fit", f.name, _default_ctx()), 10.0,
+                plan = _cached(("fit", f.name, _default_ctx()), 60.0,
                                lambda f=f: _fit_plan(f.name, _default_ctx()))
                 entry["fit"] = plan["fit"]
                 entry["reason"] = plan["reason"]
@@ -401,7 +476,7 @@ def api_models():
                 entry["reason"] = e.message
             out.append(entry)
         return out
-    return _cached("models", 30.0, _list)
+    return _cached("models", 60.0, _list)
 
 
 class FolderRequest(BaseModel):
@@ -430,6 +505,10 @@ def api_browse_folders(path: str = ""):
     many .gguf files each holds. Empty path = drive roots / home."""
     import os
     import string
+    if path.startswith("\\\\") or path.startswith("//"):
+        return JSONResponse(status_code=400, content={
+            "error": "TF-API-007", "message": "network paths are not browsable.",
+            "fix": "pick a local drive folder."})
     if not path:
         roots = []
         if os.name == "nt":

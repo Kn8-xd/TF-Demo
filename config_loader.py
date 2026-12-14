@@ -8,15 +8,21 @@ def load_config(path="tetherflow.toml"):
         raise FileNotFoundError(f"TF-CONFIG-001: {path} not found. Fix: run from repo root, check file exists.")
     with open(p, "rb") as f:
         data = tomllib.load(f)
-    # Validate ports
+    # Validate ports: ints, in range, unique (audit2 H5).
+    seen_ports = {}
     for key, port in data.get("ports", {}).items():
-        if not (1024 <= port <= 65535):
-            raise ValueError(f"TF-CONFIG-001: port {key}={port} out of range 1024-65535. Fix: edit tetherflow.toml [ports].")
+        if not isinstance(port, int) or isinstance(port, bool) or not (1024 <= port <= 65535):
+            raise ValueError(f"TF-CONFIG-001: port {key}={port!r} must be an int 1024-65535. Fix: edit tetherflow.toml [ports].")
+        if port in seen_ports:
+            raise ValueError(f"TF-CONFIG-001: ports {seen_ports[port]} and {key} both {port}. Fix: edit tetherflow.toml [ports].")
+        seen_ports[port] = key
     # Validate headrooms
     if data["devices"]["laptop_headroom_gb"] < 0 or data["devices"]["phone_headroom_gb"] < 0:
         raise ValueError("TF-CONFIG-001: headroom cannot be negative. Fix: edit tetherflow.toml [devices].")
-    if data["planner"]["context_length"] <= 0:
-        raise ValueError("TF-CONFIG-001: context_length must be > 0. Fix: edit tetherflow.toml [planner].")
+    if not (256 <= data["planner"]["context_length"] <= 131072):
+        raise ValueError("TF-CONFIG-001: context_length must be 256-131072. Fix: edit tetherflow.toml [planner].")
+    if not (0 < data["planner"].get("max_phone_share_pct", 50) <= 100):
+        raise ValueError("TF-CONFIG-001: max_phone_share_pct must be 1-100. Fix: edit tetherflow.toml [planner].")
     if data["phone"]["temp_warn_c"] >= data["phone"]["temp_max_c"]:
         raise ValueError("TF-CONFIG-001: temp_warn_c must be < temp_max_c. Fix: edit tetherflow.toml [phone].")
     # Validate required string keys (a typo here used to be a bare KeyError).
@@ -39,10 +45,9 @@ def get_adb_path(config):
     relative path while orchestrator/adb.py anchored it — same config,
     different behavior depending on the caller's CWD)."""
     raw = Path(config["transport"]["adb_path"])
-    if raw.is_absolute() or raw.exists():
+    if raw.is_absolute():
         return raw
-    alt = Path(__file__).resolve().parent / raw
-    return alt if alt.exists() else raw
+    return (Path(__file__).resolve().parent / raw).resolve()
 
 if __name__ == "__main__":
     cfg = load_config()

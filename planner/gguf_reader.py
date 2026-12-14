@@ -147,6 +147,9 @@ def read_gguf_info(path):
     if info["block_count"] is None or int(info["block_count"]) <= 0:
         raise ValueError(f"TF-PLAN-003: bad layer count in {path}. File may be corrupt, re-download.")
     info["block_count"] = int(info["block_count"])
+    if info["block_count"] > 512:
+        # Crafted GGUF DoS: per-layer list allocation (audit2).
+        raise ValueError("TF-PLAN-002: implausible block_count " + str(info["block_count"]) + " in GGUF header.")
     if info["embedding_length"] is not None:
         info["embedding_length"] = int(info["embedding_length"])
     if info["context_length"] is not None:

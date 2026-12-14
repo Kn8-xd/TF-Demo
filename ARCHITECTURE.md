@@ -1,5 +1,8 @@
 # TetherFlow — Modularity Architecture & Build Rules v1.0
 
+> **Status (2026-12-14): built.** Dashboard is a single offline HTML file (backend/static/index.html), not React. Config has no mock mode key; mock is the TETHERFLOW_MOCK env var. Version 0.2.0. Sections below are the original design rules; where they conflict with the code, the code + README win.
+
+
 **Project:** TetherFlow (was PocketPool) — solo HackWithAditya build
 **Hardware (measured 2026-11-30, Module 0 done):** HP Victus 16GB / i5-13420H / RTX 4050 6GB, ~60GB free storage. Laptop Available 8.9GB with Zen browser (was 3.1GB with Opera open). M51 SM-M515F Android 12, serial MOCKPHONE01, MemAvailable 4.47GB, 97GB free on /data. Pooled usable ~13.37GB. Target demo: 14B Q4 (~8.5GB), not 7B (runs on Victus alone). 24B Q4 is stretch/backup only. Friend's 8GB laptop = 7B portability test.
 **Constraints:** No root, no custom ROM, reversible by deleting one binary + turning off USB Debugging. Fully offline after one-time setup (model + llama.cpp + deps download). User cannot debug code alone — every step must prove it works, not just claim it.

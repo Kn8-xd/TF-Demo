@@ -35,13 +35,13 @@ def plan(gpu, cpu, phone):
 # 14B-like: GPU 25 / CPU 11 / phone 12 -> ngl 37, split phone-first.
 ph, gp, cp, ngl, split = execution_split(plan(25, 11, 12), 48, MODEL, CONFIG)
 assert (ph, gp, cp, ngl) == (12, 25, 11, 37), (ph, gp, cp, ngl)
-assert split == ["--tensor-split", "0.324,0.676"], split
+assert split == ["--tensor-split", "0.324324,0.675676"], split
 ok("14B three-way split")
 
 # 3B all-GPU: forced phone layers so the run crosses USB.
 ph, gp, cp, ngl, split = execution_split(plan(36, 0, 0), 36, MODEL, CONFIG)
 assert ph == 3 and gp == 33 and cp == 0 and ngl == 36, (ph, gp, cp, ngl)
-assert split == ["--tensor-split", "0.083,0.917"], split
+assert split == ["--tensor-split", "0.083333,0.916667"], split
 ok("3B forced demo split")
 
 # CPU + phone only (no GPU laptop): split 1,0.

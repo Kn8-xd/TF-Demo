@@ -90,7 +90,7 @@
   .eyebrow{font-family:var(--mono); font-size:12px; font-weight:700; letter-spacing:.32em;
     color:var(--live); text-transform:uppercase}
   .eyebrow::before{content:"▸ "}
-  h1.title{margin:14px 0 0; font-size:clamp(58px,11.5vw,152px); line-height:.92;
+  h1.title{margin:14px 0 0; font-size:clamp(42px,11.5vw,152px); line-height:.92;
     font-weight:850; letter-spacing:-.035em; text-transform:uppercase}
   h1.title .flow{color:var(--accent); text-shadow:0 0 44px var(--accent-glow)}
   .hero-sub{margin-top:20px; max-width:640px; font-size:clamp(16px,2vw,20px);
@@ -102,10 +102,6 @@
     animation:wordIn .7s var(--ease) forwards}
   @keyframes wordIn{to{opacity:1; transform:none; filter:none}}
   .controls{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:34px}
-  .seg{position:relative; display:flex; background:var(--surface); border:1px solid var(--line); padding:3px}
-  .seg .thumb{position:absolute; top:3px; bottom:3px; background:var(--accent);
-    box-shadow:0 0 18px var(--accent-glow);
-    transition:left .34s var(--ease), width .34s var(--ease)}
   .seg button{position:relative; z-index:1; border:0; background:transparent; padding:10px 22px;
     font-family:var(--mono); font-size:13px; font-weight:800; letter-spacing:.08em;
     color:var(--ink2); transition:color .2s}
@@ -408,7 +404,7 @@
   body.stale .wrap,body.stale .hero{opacity:.72}
   .p-q{font-size:clamp(15px,2vw,20px);color:var(--ink2);font-weight:650;margin-bottom:10px}
   .p-q:not(:empty)::before{content:"You asked: ";color:var(--ink3);font-weight:500}
-  body.demo-safe #silk,body.demo-safe #heroCanvas,body.demo-safe .grain{display:none!important}
+  body.demo-safe #silk,body.demo-safe #heroCanvas,body.demo-safe .bg-grain{display:none!important}
   #btnStopGen[hidden]{display:none}
 </style>
 </head>
@@ -692,10 +688,10 @@
   }
 
   /* ---------- theme ---------- */
-  function setTheme(t){
+  function setTheme(t, persist){
     document.documentElement.setAttribute("data-theme", t);
     $("themeLbl").textContent = t === "paper" ? "Ink" : "Paper";
-    try { localStorage.setItem("tf-theme", t); } catch (_) {}
+    if (persist !== false) { try { localStorage.setItem("tf-theme", t); } catch (_) {} }
     drawChart();
   }
   try {
@@ -719,9 +715,14 @@
     if (announce) log("Model to start: <b>" + esc(m) + "</b>");
     refreshFit();
   }
+  let modelListSig = "";
   async function refreshModelList(){
+    if (document.activeElement === $("modelSelect")) return; // never snap shut under a judge
     try {
       const models = await api("/api/models");
+      const sig = (models || []).map((m) => m.file + ":" + m.fit).join("|");
+      if (sig === modelListSig && modelFiles.length) return;
+      modelListSig = sig;
       modelFiles = models || [];
       const sel = $("modelSelect");
       const keep = selectedModel;
@@ -821,9 +822,11 @@
     cap.textContent = status === "up" ? "Tokens crossing USB" : status === "starting" ? "Connecting…" : "USB tether";
     renderPreflightSummary();
   }
+  let statusFails = 0;
   async function refreshStatus(){
     try {
       const st = await api("/api/status");
+      statusFails = 0;
       pf.backend = true;
       $("staleBanner").hidden = true;
       document.body.classList.remove("stale");
@@ -837,10 +840,12 @@
       $("pModel").textContent = st.model || "";
       return st;
     } catch (e) {
+      statusFails += 1;
       pf.backend = false;
       $("staleBanner").hidden = false;
       document.body.classList.add("stale");
-      setStatus("down");
+      // One dropped poll must not declare a live stack down (audit2 H5).
+      if (statusFails >= 2) setStatus("down");
       renderPreflight();
       return null;
     }
@@ -848,8 +853,16 @@
 
   /* ---------- preflight ---------- */
   async function refreshFit(){
-    try { pf.fit = await api("/api/fit?model=" + encodeURIComponent(selectedModel)); }
-    catch (e) { pf.fit = { fit: "does_not_fit", reason: (e && e.message) || "Fit check failed.", total_layers: 0, assignments: [] }; }
+    const m = selectedModel;
+    try {
+      const fit = await api("/api/fit?model=" + encodeURIComponent(m));
+      if (m !== selectedModel) return; // stale response for old model
+      pf.fit = fit;
+    }
+    catch (e) {
+      if (m !== selectedModel) return;
+      pf.fit = { fit: "does_not_fit", reason: (e && e.message) || "Fit check failed.", total_layers: 0, assignments: [] };
+    }
     renderPreflight();
     if (pf.fit && pf.fit.total_layers && currentStatus !== "up"){
       const phone = (pf.fit.assignments || []).filter((a) => a.device === "phone")
@@ -895,7 +908,7 @@
     items.push({
       state: !doc ? "warn" : doc.passed === doc.total ? "pass" : "fail",
       what: "Health checks",
-      detail: !doc ? "Running the 10 checks…" : doc.passed === doc.total
+      detail: !doc ? "Running the 11 checks…" : doc.passed === doc.total
         ? "All " + doc.total + " checks pass — binaries, ports, GPU, state."
         : firstBad ? firstBad.name + ": " + (firstBad.detail || "failed") : "Some checks failed.",
       fix: doc && doc.passed !== doc.total ? "Open Check health below for the full list." : "",
@@ -1001,7 +1014,7 @@
     $("pSub").innerHTML = phoneLayers > 0
       ? (planned
           ? "Planned: <b>" + phoneLayers + " of " + totalLayers + " layers</b> on the phone once started."
-          : "<b>" + phoneLayers + " of " + totalLayers + " layers</b> run on the phone. Neither device holds this model alone — together they do.")
+          : "<b>" + phoneLayers + " of " + totalLayers + " layers</b> run on the phone. The phone is holding and computing real layers of this model, live.")
       : (planned ? "Planned: laptop only." : "Running on the laptop alone.");
   }
   function setSweep(on){
@@ -1146,7 +1159,13 @@
   }
 
   /* ---------- start / stop ---------- */
+  let startStopBusy = false;
   async function doStart(){
+    if (startStopBusy) return;
+    startStopBusy = true;
+    try { await doStartInner(); } finally { startStopBusy = false; }
+  }
+  async function doStartInner(){
     const model = selectedModel;
     const fitBad = pf.fit && pf.fit.fit === "does_not_fit";
     const doctorBad = pf.doctor && pf.doctor.failed > 0;
@@ -1191,6 +1210,11 @@
     }
   }
   async function doStop(){
+    if (startStopBusy) return;
+    startStopBusy = true;
+    try { await doStopInner(); } finally { startStopBusy = false; }
+  }
+  async function doStopInner(){
     log("Stopping the stack…", "act");
     try {
       await api("/api/stop", { method: "POST", body: JSON.stringify({}) });
@@ -1346,7 +1370,7 @@
   /* ---------- tools ---------- */
   async function doDoctor(){
     const out = $("toolOut");
-    out.innerHTML = '<span class="quiet small">Running the 10 checks…</span>';
+    out.innerHTML = '<span class="quiet small">Running the 11 checks…</span>';
     try {
       const d = await api("/api/doctor");
       pf.doctor = d; renderPreflight();
@@ -1469,7 +1493,7 @@
         const i = modelFiles.findIndex((m) => m.file === selectedModel);
         selectModel(modelFiles[(i + 1) % modelFiles.length].file, true);
       } },
-    { label: "Check health", sub: "10 checks", keys: "doctor health check", run: () => doDoctor() },
+    { label: "Check health", sub: "11 checks", keys: "doctor health check", run: () => doDoctor() },
     { label: "Check fit", sub: "will it fit", keys: "fit ram memory plan", run: () => doFit() },
     { label: "Free RAM", sub: "dry run first", keys: "free ram close apps memory", run: () => doRam() },
     { label: "Presenter mode", sub: "Esc to exit", keys: "presenter demo fullscreen present", run: () => openPresenter() },
@@ -1515,7 +1539,8 @@
       return;
     }
     if (e.key === "Escape"){
-      if ($("paletteOverlay").classList.contains("open")) closePalette();
+      if ($("folderOverlay").classList.contains("open")) closeFolderPicker();
+      else if ($("paletteOverlay").classList.contains("open")) closePalette();
       else if ($("presenterOverlay").classList.contains("open")) closePresenter();
       return;
     }
@@ -1525,24 +1550,31 @@
       else if (e.key === "Enter"){ e.preventDefault(); runPalette(paletteSel); }
       return;
     }
-    const typing = /INPUT|TEXTAREA/.test(document.activeElement && document.activeElement.tagName || "");
-    if (!typing && e.key.toLowerCase() === "p" && !e.ctrlKey && !e.metaKey) openPresenter();
+    const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement && document.activeElement.tagName || "");
+    if (!typing && !document.querySelector(".overlay.open")
+        && e.key.toLowerCase() === "p" && !e.ctrlKey && !e.metaKey) openPresenter();
   });
 
-  /* ---------- demo-safe ---------- */
-  $("btnDemo").addEventListener("click", () => {
-    DEMO_SAFE = !DEMO_SAFE;
+  /* ---------- demo-safe (persisted: an F5 must not resurrect effects) ---------- */
+  let themeBeforeDemo = null;
+  function applyDemoSafe(on, announce){
+    DEMO_SAFE = on;
     document.body.classList.toggle("demo-safe", DEMO_SAFE);
     $("demoLbl").textContent = DEMO_SAFE ? "Demo-safe ✓" : "Demo-safe";
+    try { localStorage.setItem("tf-demo-safe", DEMO_SAFE ? "1" : "0"); } catch (_) {}
     if (DEMO_SAFE){
-      setTheme("ink");
+      themeBeforeDemo = document.documentElement.getAttribute("data-theme") || "ink";
+      setTheme("ink", false);
       const demo = modelFiles.find((m) => (m.file || "").includes("14B"));
       if (demo) selectModel(demo.file, false);
-      log("<b>Demo-safe on:</b> effects off, Ink theme" + (demo ? ", 14B selected" : "") + ".", "ok");
+      if (announce) log("<b>Demo-safe on:</b> effects off, Ink theme" + (demo ? ", 14B selected" : "") + ".", "ok");
     } else {
-      log("Demo-safe off — effects back.", "act");
+      if (themeBeforeDemo) setTheme(themeBeforeDemo, false);
+      if (announce) log("Demo-safe off — effects back.", "act");
     }
-  });
+  }
+  $("btnDemo").addEventListener("click", () => applyDemoSafe(!DEMO_SAFE, true));
+  try { if (localStorage.getItem("tf-demo-safe") === "1") applyDemoSafe(true, false); } catch (_) {}
 
   /* ---------- wire up + poll ---------- */
   $("btnStart").addEventListener("click", doStart);
@@ -1560,9 +1592,12 @@
   } catch (_) {}
   refreshStatus(); refreshMetrics(); refreshDevices(); refreshFit(); refreshDoctor();
   refreshModelList();
-  setInterval(guarded("status", refreshStatus), 1500);
-  setInterval(guarded("metrics", refreshMetrics), 1000);
-  setInterval(guarded("devices", refreshDevices), 4000);
+  // Hidden tabs stop polling (status keeps a slow heartbeat): six
+  // tabs used to mean 13 req/s + adb probes (audit2 M1).
+  setInterval(() => { if (!document.hidden) guarded("status", refreshStatus)(); }, 1500);
+  setInterval(() => { if (document.hidden) guarded("status", refreshStatus)(); }, 10000);
+  setInterval(() => { if (!document.hidden) guarded("metrics", refreshMetrics)(); }, 1000);
+  setInterval(() => { if (!document.hidden) guarded("devices", refreshDevices)(); }, 4000);
   // Doctor/fit are pre-start checks: stop polling them while the stack
   // is up so they never compete with inference (audit). Model change
   // and the tool buttons still refresh on demand.
@@ -1776,7 +1811,7 @@
       let lastSpawn = 0;
       function frame(ts){
         requestAnimationFrame(frame);
-        if (!visible || document.hidden || !W) return;
+        if (!visible || document.hidden || !W || DEMO_SAFE) return;
         tiltX += (targetTiltX - tiltX) * 0.045;
         tiltY += (targetTiltY - tiltY) * 0.045;
         ctx.clearRect(0, 0, W, H);

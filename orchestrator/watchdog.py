@@ -49,14 +49,24 @@ def main():
         config = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
     except Exception:
         return 0
-    state = pm.load_state()
+    # Spawned just before the final state save: wait for "up" instead
+    # of exiting instantly and leaving the run unwatched (audit2 C7).
+    state = None
+    for _ in range(50):
+        state = pm.load_state()
+        if state and state.get("status") == "up":
+            break
+        time.sleep(0.2)
     if not state or state.get("status") != "up":
         return 0
     _record_own_pid(state)
     server_port = state.get("server_port", config["ports"]["llama_server"])
     fails = 0
+    stable_cycles = 0
     while True:
-        time.sleep(2)
+        # 2s while fresh, 5s once stable: halves adb/USB wakeups
+        # during long generations (audit2 speed).
+        time.sleep(2 if stable_cycles < 30 else 5)
         state = pm.load_state()
         if not state or state.get("status") != "up":
             return 0
@@ -69,6 +79,7 @@ def main():
                 ok = False
         if ok:
             fails = 0
+            stable_cycles += 1
         else:
             fails += 1
             if fails >= 3:

@@ -14,15 +14,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_FILE = REPO_ROOT / ".tetherflow-model-dirs.json"
 
 
-def load_dirs():
-    """Registered extra model folders (existing dirs only)."""
+def _raw_dirs():
     try:
         data = json.loads(REGISTRY_FILE.read_text(encoding="utf-8"))
-        dirs = data.get("dirs", []) if isinstance(data, dict) else []
+        return data.get("dirs", []) if isinstance(data, dict) else []
     except (OSError, ValueError):
         return []
+
+
+def load_dirs():
+    """Registered folders that currently exist. Raw list is never
+    rewritten from this filtered view: an unplugged drive must not
+    lose its registration (audit2 H1, landed late)."""
     out = []
-    for d in dirs:
+    for d in _raw_dirs():
         p = Path(str(d))
         if p.is_dir() and p not in out:
             out.append(p)
@@ -30,9 +35,10 @@ def load_dirs():
 
 
 def save_dirs(dirs):
-    REGISTRY_FILE.write_text(
-        json.dumps({"dirs": [str(d) for d in dirs]}, indent=2),
-        encoding="utf-8")
+    tmp = REGISTRY_FILE.with_name(REGISTRY_FILE.name + ".tmp")
+    tmp.write_text(json.dumps({"dirs": [str(d) for d in dirs]}, indent=2),
+                   encoding="utf-8")
+    tmp.replace(REGISTRY_FILE)
 
 
 def add_dir(folder):
@@ -41,18 +47,18 @@ def add_dir(folder):
     if not p.is_dir():
         raise ValueError("not a folder: " + str(folder))
     p = p.resolve()
-    dirs = load_dirs()
-    if p not in dirs:
-        dirs.append(p)
-        save_dirs(dirs)
-    return p, len(list(p.glob("*.gguf")))
+    raw = _raw_dirs()
+    if str(p) not in raw:
+        raw.append(str(p))
+        save_dirs(raw)
+    return p, len(_ggufs(p))
 
 
 def remove_dir(folder):
-    p = Path(str(folder)).expanduser()
-    dirs = [d for d in load_dirs() if str(d) != str(p) and d != p]
-    save_dirs(dirs)
-    return dirs
+    p = str(Path(str(folder)).expanduser())
+    raw = [d for d in _raw_dirs() if str(d) != p]
+    save_dirs(raw)
+    return load_dirs()
 
 
 def search_dirs(config):
@@ -64,14 +70,26 @@ def search_dirs(config):
     return dirs
 
 
+def _ggufs(folder):
+    # Windows glob is case-insensitive: *.gguf already matches .GGUF,
+    # so dedupe by lowercase name or every file counts twice.
+    seen = {}
+    for f in list(folder.glob("*.gguf")) + list(folder.glob("*.GGUF")):
+        seen.setdefault(f.name.lower(), f)
+    return [seen[k] for k in sorted(seen)]
+
+
 def all_model_files(config):
-    """Every .gguf across all search dirs, name-sorted, de-duplicated
-    by filename (first dir wins)."""
+    """Every .gguf across all search dirs, name-sorted. Duplicates:
+    first dir wins, never silently."""
     seen = {}
     for d in search_dirs(config):
         if not d.is_dir():
             continue
-        for f in sorted(d.glob("*.gguf")):
+        for f in _ggufs(d):
+            if f.name in seen and seen[f.name] != f:
+                print("note: duplicate model name " + f.name + " in " +
+                      str(f.parent) + " shadowed by " + str(seen[f.name].parent) + ".")
             seen.setdefault(f.name, f)
     return [seen[name] for name in sorted(seen)]
 
@@ -81,9 +99,11 @@ def find_model(config, name):
     Returns a Path or None."""
     files = all_model_files(config)
     for f in files:
-        if f.name == name:
+        if f.name.lower() == name.lower():
             return f
-    matches = [f for f in files if name in f.name]
+    import re
+    pat = re.compile(r"(?<![0-9A-Za-z])" + re.escape(name) + r"(?![0-9])", re.I)
+    matches = [f for f in files if pat.search(f.name)]
     if matches:
         if len(matches) > 1:
             print("note: " + str(len(matches)) + " models match '" + name +

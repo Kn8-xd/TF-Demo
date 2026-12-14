@@ -28,7 +28,7 @@ from backend._util import call_quiet, is_mock  # noqa: E402
 from orchestrator.cli import do_fit, do_status  # noqa: E402
 
 CACHE_TTL_S = 1.0
-_cache = {"value": None, "fetched_at": 0.0, "paused": False}
+_cache = {"value": None, "fetched_at": 0.0}
 _refresh_lock = threading.Lock()
 # Instant tok/s state (audit I5): previous cumulative sample per run.
 _prev_sample = {"run_id": None, "comp_tokens": None, "comp_seconds": None,
@@ -151,10 +151,11 @@ def _refresh():
     now = int(time.time())
     if is_mock():
         return _mock_metrics()
-    try:
-        status = call_quiet(do_status, None)
-    except Exception:
-        status = {"status": "down", "reason": "status failed"}
+    # State file directly, NOT do_status: that ran 2 adb spawns every
+    # second during generation, contending with the RPC link itself
+    # (audit2 #5). Health check below is the liveness proof.
+    from orchestrator import process_manager as pm
+    status = pm.load_state() or {"status": "down", "reason": "no state file"}
     model_name = status.get("model") or "unknown"
     run_id = "none"
     run_dir = status.get("run_dir") if isinstance(status, dict) else None
@@ -231,6 +232,12 @@ def _refresh():
     now_s = time.time()
     if comp_tokens is not None and comp_seconds is not None:
         prev = _prev_sample
+        if prev["run_id"] != run_id:
+            # New run: previous rate/TTFT must not bleed across (#10).
+            prev["rate"] = 0.0
+            prev["rate_at"] = 0.0
+            _last_ttft["ms"] = -1
+            _last_ttft["at"] = 0.0
         if (prev["run_id"] == run_id and prev["comp_tokens"] is not None
                 and comp_tokens > prev["comp_tokens"]):
             d_tokens = comp_tokens - prev["comp_tokens"]
@@ -296,8 +303,6 @@ def get_metrics():
     refresh it. While paused (Module 7 benchmark) it returns the last
     cached value instead of fetching. Never raises."""
     now = time.time()
-    if _cache["paused"] and _cache["value"] is not None:
-        return _cache["value"]
     if _cache["value"] is not None and (now - _cache["fetched_at"]) < CACHE_TTL_S:
         return _cache["value"]
     # Single-flight (audit I8): concurrent polls past TTL used to each
@@ -324,8 +329,3 @@ def get_metrics():
     _cache["fetched_at"] = now
     return value
 
-
-def resume_telemetry():
-    """Resume fetching. The next get_metrics() call refreshes."""
-    _cache["paused"] = False
-    _cache["fetched_at"] = 0.0

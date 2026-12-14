@@ -72,7 +72,11 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048):
         gpu_layers = _layers_for_budget(gbs, 0, max(0.0, usable_vram - overhead))
         gpu_layers = min(total_layers, gpu_layers)
     remaining = total_layers - gpu_layers
-    if total_est <= laptop_usable or (gpu_layers == total_layers):
+    # RAM only holds CPU layers + KV; GPU weights live in VRAM. The old
+    # total_est test double-counted them and pushed normal 14B runs
+    # into fits_split with 0 phone layers (audit2 C4).
+    cpu_ram_need = (_range_gb(gbs, gpu_layers, total_layers - 1) if remaining else 0.0) + ctx_gb
+    if cpu_ram_need <= laptop_usable or (gpu_layers == total_layers):
         fit = "fits_laptop"
         if gpu_layers == total_layers:
             assignments = [SplitAssignment(device="laptop", device_id="laptop", layer_start=0, layer_end=total_layers-1, layer_count=total_layers, est_ram_gb=round(_range_gb(gbs, 0, total_layers-1) + overhead, 2), compute="gpu")]

@@ -41,15 +41,20 @@ def _run_up(job_id, model, cpu_only, tensor_split, started_at):
         args = argparse.Namespace(model=model, cpu_only=cpu_only, tensor_split=tensor_split)
         result = call_quiet(do_up, args)
         with _lock:
-            _job = {"job_id": job_id, "status": "ready", "model": model,
-                    "started_at": started_at, "result": result, "error": None}
+            if _job and _job.get("job_id") == job_id:
+                _job = {"job_id": job_id, "status": "ready", "model": model,
+                        "started_at": started_at, "result": result, "error": None}
     except TFError as e:
         with _lock:
+            if not (_job and _job.get("job_id") == job_id):
+                return
             _job = {"job_id": job_id, "status": "failed", "model": model,
                     "started_at": started_at, "result": None,
                     "error": {"error": e.code, "message": e.message, "fix": e.fix}}
     except Exception as e:
         with _lock:
+            if not (_job and _job.get("job_id") == job_id):
+                return
             _job = {"job_id": job_id, "status": "failed", "model": model,
                     "started_at": started_at, "result": None,
                     "error": {"error": "TF-API-000", "message": "unexpected: " + str(e),

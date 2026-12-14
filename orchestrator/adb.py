@@ -20,16 +20,14 @@ _MOCK_FORWARDS = set()
 
 
 def get_adb_path(config):
-    """Resolve the adb exe. Relative paths are tried against the working
-    directory first (old behaviour), then against the repo root."""
+    """Resolve the adb exe, repo-anchored only. CWD-first resolution
+    let a planted platform-tools/adb.exe execute with your privileges
+    (audit2 H2)."""
     raw = config["transport"]["adb_path"]
     p = Path(raw)
-    if p.is_absolute() or p.exists():
+    if p.is_absolute():
         return p
-    alt = Path(__file__).resolve().parents[1] / raw
-    if alt.exists():
-        return alt
-    return p
+    return (Path(__file__).resolve().parents[1] / raw).resolve()
 
 
 def _mock(args):
@@ -99,11 +97,11 @@ def run_adb(config, args, timeout=15):
 
 
 def device_present(config):
-    out = run_adb(config, ["devices"])
-    for line in out.splitlines()[1:]:
-        if line.strip().endswith("\tdevice"):
-            return True
-    return False
+    """True if a usable phone is attached — the PINNED serial when one
+    is set, not just any device (audit2 C3)."""
+    serial = _serial(config)
+    found = devices(config)
+    return serial in found if serial else bool(found)
 
 
 def devices(config):

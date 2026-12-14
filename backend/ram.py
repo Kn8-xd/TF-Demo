@@ -24,7 +24,7 @@ def free_ram(dry_run=True):
     matched process is terminated, then force-killed if it lingers."""
     found = []
     total_mb = 0.0
-    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+    for proc in psutil.process_iter(["pid", "name", "memory_info", "create_time"]):
         try:
             name = (proc.info.get("name") or "").lower()
             if name not in ALLOWLIST:
@@ -32,7 +32,8 @@ def free_ram(dry_run=True):
             mem = proc.info.get("memory_info")
             rss = mem.rss if mem else 0
             mb = round(rss / 1024 ** 2, 1)
-            found.append({"name": proc.info.get("name"), "pid": proc.info["pid"], "mb": mb})
+            found.append({"name": proc.info.get("name"), "pid": proc.info["pid"], "mb": mb,
+                          "_create_time": proc.info.get("create_time")})
             total_mb += mb
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
@@ -50,6 +51,11 @@ def free_ram(dry_run=True):
         for item in found:
             try:
                 p = psutil.Process(item["pid"])
+                # PID-reuse guard: browser exits, PID recycled by
+                # llama-server/python, we must not kill our own stack.
+                if (p.name().lower() not in ALLOWLIST
+                        or p.create_time() != item.get("_create_time")):
+                    continue
                 p.terminate()
                 procs.append(p)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -66,6 +72,8 @@ def free_ram(dry_run=True):
         closed = closed_count > 0
     # count = actually closed in close mode (attempted != closed when
     # AccessDenied); in dry-run it is the would-close count.
+    for item in found:
+        item.pop("_create_time", None)
     return {"dry_run": dry_run, "processes": found, "total_mb": total_mb,
             "closed": closed,
             "count": len(found) if dry_run else closed_count}

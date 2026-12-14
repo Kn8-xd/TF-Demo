@@ -23,4 +23,10 @@ check_*.py
 Thumbs.db
 .DS_Store
 .tetherflow-versioncache.json
-.tetherflow-model-dirs.json
+.tetherflow-*.json
+.tetherflow-stack.lock
+*.exe
+*.dll
+*.so
+*.tar.gz
+*.mp4

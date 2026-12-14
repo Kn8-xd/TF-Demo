@@ -49,7 +49,9 @@ def new_run_dir():
 def save_state(state):
     # Atomic write (audit I7): watchdog/backend read this file every
     # 1-2s; an in-place write can be read torn and treated as "down".
-    tmp = STATE_FILE.with_suffix(".json.tmp")
+    # Per-pid tmp: watchdog + up/down saving concurrently used to
+    # interleave on one shared tmp name (audit2 C7).
+    tmp = STATE_FILE.with_name(STATE_FILE.name + "." + str(os.getpid()) + ".tmp")
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
 

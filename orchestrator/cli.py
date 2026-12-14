@@ -122,6 +122,13 @@ def _push_phone_binaries(config):
     except ValueError:
         _so_count = 0
     need_libs = _so_count != len(libs)
+    if need_binary or need_libs:
+        # Never overwrite files under a running rpc-server: the old
+        # process keeps serving with a fresh stamp (audit2 C6).
+        try:
+            adb.shell(config, "pkill -f rpc-server || true")
+        except TFError:
+            pass
     if need_binary:
         print("pushing rpc-server to the phone...")
         adb.run_adb(config, ["push", str(binary), remote])
@@ -133,11 +140,12 @@ def _push_phone_binaries(config):
         for lib in libs:
             adb.run_adb(config, ["push", str(lib), "/data/local/tmp/"])
     script = Path(__file__).resolve().parent / "start-rpc.sh"
-    # Always re-push: the script is ~200 bytes, and push-if-missing left a
-    # stale copy on the phone after local edits (audit fix, 2026-12-03).
-    adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
-    adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh; "
-                      "echo b12887 > /data/local/tmp/.tf-build")
+    # Re-push only when the stamp says the phone copy may be stale;
+    # stamp is written LAST, after binary+libs+script (audit2 C6).
+    if need_binary or need_libs or _stamp != "b12887":
+        adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
+        adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh; "
+                          "echo b12887 > /data/local/tmp/.tf-build")
 
 
 def _validate_tensor_split(raw):
@@ -201,9 +209,11 @@ def execution_split(plan, total_layers, model_path, config):
         if forced <= 0:
             raise TFError("TF-ORCH-013", "The phone has no free RAM for even one layer.",
                           "close apps on the phone, then retry.")
-        take_gpu = min(forced, gpu)
-        gpu -= take_gpu
-        cpu -= (forced - take_gpu)
+        # Take forced layers from CPU first: same phone load, strictly
+        # less slow CPU work (stage analysis 2026-12-14).
+        take_cpu = min(forced, cpu)
+        cpu -= take_cpu
+        gpu -= (forced - take_cpu)
         phone = forced
         print("note: planner fits this model on the laptop; forcing " + str(forced) +
               " layers onto the phone so the run crosses USB.")
@@ -215,8 +225,8 @@ def execution_split(plan, total_layers, model_path, config):
     elif phone == 0:
         split_arg = ["--tensor-split", "0,1"]
     else:
-        phone_frac = round(phone / ngl, 3)
-        gpu_frac = round(1.0 - phone_frac, 3)
+        phone_frac = round(phone / ngl, 6)
+        gpu_frac = round(1.0 - phone_frac, 6)
         split_arg = ["--tensor-split", str(phone_frac) + "," + str(gpu_frac)]
     return phone, gpu, cpu, ngl, split_arg
 
@@ -284,6 +294,12 @@ def _diagnose_unhealthy(config, server_port, rpc_port, llama_pid):
 def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
+        # Crash during load must fail in seconds, not after the full
+        # 60-125s timeout (audit2 C2).
+        if llama_pid and not pm.pid_alive(llama_pid):
+            raise TFError("TF-ORCH-006",
+                          "llama-server exited during load (PID " + str(llama_pid) + " gone).",
+                          "read the newest logs/*/llama-server.log tail, fix the cause, then up again.")
         try:
             with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
                 if r.status == 200:
@@ -420,13 +436,58 @@ def _wake_lock_on(config):
 def _wake_lock_restore(config, prior):
     if prior is None:
         return
+    # prior came from the phone/state file: whitelist, never interpolate
+    # raw into Android shell (audit2 H3).
+    if str(prior) not in ("0", "1", "2", "3", "7"):
+        prior = "0"
     try:
         adb.shell(config, "settings put global stay_on_while_plugged_in " + str(prior))
     except TFError:
         pass
 
 
-def do_up(args):
+class _StackLock:
+    """Inter-process lock across do_up/do_down (audit2 C1): two ups
+    (CLI + dashboard) used to orphan servers and fake READY off the
+    winner's health check. O_EXCL pidfile; stale if owner pid dead."""
+    def __init__(self):
+        self.path = REPO_ROOT / ".tetherflow-stack.lock"
+        self.acquired = False
+
+    def __enter__(self):
+        for _ in range(2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                self.acquired = True
+                return self
+            except FileExistsError:
+                try:
+                    owner = int(self.path.read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    owner = None
+                if owner and pm.pid_alive(owner):
+                    raise TFError("TF-ORCH-015",
+                                  "another up/down is already running (PID " + str(owner) + ").",
+                                  "wait for it to finish, then check: python tetherflow.py status")
+                try:
+                    self.path.unlink()
+                except OSError:
+                    pass
+        raise TFError("TF-ORCH-015", "could not take the stack lock.",
+                      "delete .tetherflow-stack.lock if no up/down is running.")
+
+    def __exit__(self, *exc):
+        if self.acquired:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def _do_up(args):
     """Start the stack and prove the first token. Returns a dict for the
     backend / API (the CLI wrapper cmd_up prints the same lines and
     returns the exit code). Raises TFError on failure.
@@ -444,7 +505,13 @@ def do_up(args):
     cpu_only = bool(getattr(args, "cpu_only", False))
     # Idempotent fast path: a healthy stack for the same model is already up.
     state = pm.load_state()
-    if state and state.get("status") == "up" and state.get("model") == model_name:
+    if (state and state.get("status") == "up" and state.get("model") != model_name
+            and not getattr(args, "dry_run", False)):
+        raise TFError("TF-ORCH-017",
+                      "already up with " + str(state.get("model")) + "; you asked for " + model_name + ".",
+                      "run: python tetherflow.py down, then up with the new model.")
+    if (state and state.get("status") == "up" and state.get("model") == model_name
+            and not getattr(args, "dry_run", False) and not cpu_only):
         server_port = state.get("server_port", config["ports"]["llama_server"])
         if pm.port_in_use(server_port) and _healthy(server_port):
             print("already up: http://127.0.0.1:" + str(server_port) + " (" + model_name + ", since " + str(state.get("started", "?")) + ")")
@@ -564,7 +631,7 @@ def do_up(args):
             print("adb forward: " + fwd.ensure() + " [" + _t() + "]")
             if not _rpc_port_answers(rpc_port):
                 print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
-                if rpc_pid:
+                if rpc_pid and str(rpc_pid).isdigit():
                     adb.shell(config, "kill " + str(rpc_pid))
                 rpc_pid = adb.start_rpc_server(config)
                 print("rpc-server restarted on the phone (PID " + str(rpc_pid) + ").")
@@ -634,10 +701,17 @@ def do_up(args):
         proof_kb = 0
         if use_phone:
             proof_kb = adb.phone_rpc_rss_kb(config)
+            expected_kb = int(model.stat().st_size / total_layers * phone_layers / 1024) if total_layers else 0
             if proof_kb > 0:
                 print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights. [" + _t() + "]")
-            else:
-                print("warn: phone rpc-server holds no weights yet (VmRSS 0) - check the phone log.")
+            if phone_layers > 0 and proof_kb < expected_kb * 0.5:
+                # READY with no phone proof = the demo claim unverified
+                # (audit2 H7). Fail loud, with the numbers.
+                raise TFError("TF-ORCH-016",
+                              "phone proof too small: holds " + str(round(proof_kb / 1024, 1)) +
+                              " MB, expected ~" + str(round(expected_kb / 1024, 1)) +
+                              " MB for " + str(phone_layers) + " layers.",
+                              "check /data/local/tmp/rpc-server.log on the phone, then down + up.")
         assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
         _save_run_json(run_dir, {
             "model": model_name,
@@ -699,6 +773,16 @@ def do_up(args):
         raise
 
 
+def do_up(args):
+    with _StackLock():
+        return _do_up(args)
+
+
+def do_down(args):
+    with _StackLock():
+        return _do_down(args)
+
+
 def cmd_up(args):
     """CLI wrapper: run do_up, return the exit code (0 on success).
     TFError propagates to main(), which prints it and returns 1 — unchanged.
@@ -707,7 +791,7 @@ def cmd_up(args):
     return 0
 
 
-def do_down(args):
+def _do_down(args):
     """Stop the stack. Returns a dict for the backend / API; the CLI
     wrapper cmd_down returns the exit code. Prints as before, raises
     TFError as before.
@@ -773,6 +857,11 @@ def do_status(args):
     wrapper cmd_status returns the exit code. Prints as before."""
     config = _config()
     state = pm.load_state()
+    if state and state.get("status") == "starting":
+        # Distinct from down: reporting down invited a second Start (C1).
+        print("status: starting (model " + str(state.get("model", "?")) + ").")
+        return {"status": "starting", "model": state.get("model"),
+                "started": state.get("started")}
     if not state or state.get("status") != "up":
         print("status: down (no state file).")
         return {"status": "down", "reason": "no state file"}
@@ -1114,9 +1203,10 @@ def _bench_one(server_port, prompt, max_tokens):
             if delta.get("content"):
                 if first_at is None:
                     first_at = time.time()
+                tokens += 1  # fallback if usage chunk never arrives
             usage = ev.get("usage") or {}
             if usage.get("completion_tokens"):
-                tokens = int(usage["completion_tokens"])
+                tokens = max(tokens, int(usage["completion_tokens"]))
     total = time.time() - t0
     ttft = (first_at - t0) if first_at else total
     gen = max(0.001, total - ttft)
@@ -1139,6 +1229,9 @@ def do_bench(args):
         raise TFError("TF-BENCH-001", "llama-server is not answering /health.",
                       "Run: python tetherflow.py down, then up again.")
     max_tokens = int(getattr(args, "max_tokens", 128) or 128)
+    if not (1 <= max_tokens <= 2048):
+        raise TFError("TF-BENCH-002", "--max-tokens must be 1-2048.",
+                      "rerun with a sane value, e.g. --max-tokens 128")
     results = []
     print("bench: " + str(state.get("model")) + " on :" + str(server_port) +
           ", " + str(len(BENCH_PROMPTS)) + " prompts x " + str(max_tokens) + " tokens, temp 0")

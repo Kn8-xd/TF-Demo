@@ -27,7 +27,28 @@ from backend._util import is_mock
 from backend import telemetry
 from orchestrator.errors import TFError
 
-CHAT_URL = "http://127.0.0.1:8080/v1/chat/completions"
+import threading
+
+# One generation at a time (llama-server --parallel 1). Without this,
+# ~40 concurrent chats exhaust the backend threadpool and the whole
+# dashboard freezes (audit2 #4).
+_gen_lock = threading.Lock()
+
+
+def _chat_url():
+    """Chat URL from the state file port, not hardcoded 8080 (#7)."""
+    from orchestrator import process_manager as pm
+    state = pm.load_state() or {}
+    port = state.get("server_port", 8080)
+    if not isinstance(port, int) or not (1 <= port <= 65535):
+        port = 8080
+    return "http://127.0.0.1:" + str(port) + "/v1/chat/completions"
+
+
+def _acquire_gen():
+    if not _gen_lock.acquire(blocking=False):
+        raise TFError("TF-API-008", "already generating a reply.",
+                      "wait for the current reply, or press Stop generation.")
 STREAM_IDLE_TIMEOUT_S = 60  # no token for 60s = server/phone is stuck
 
 
@@ -76,6 +97,14 @@ def chat_reply(message=None, max_tokens=256, temperature=0.7, messages=None):
     stack is down (TF-API-001) or the server does not answer (TF-API-005)."""
     if is_mock():
         return {"reply": "[mock] The capital of France is Paris.", "tokens": 8, "elapsed_ms": 120}
+    _acquire_gen()
+    try:
+        return _chat_reply_locked(message, max_tokens, temperature, messages)
+    finally:
+        _gen_lock.release()
+
+
+def _chat_reply_locked(message, max_tokens, temperature, messages):
     model = _stack_model()
     payload = json.dumps({
         "model": model,
@@ -84,7 +113,7 @@ def chat_reply(message=None, max_tokens=256, temperature=0.7, messages=None):
         "max_tokens": max_tokens,
         "stream": False,
     }).encode("utf-8")
-    req = urllib.request.Request(CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(_chat_url(), data=payload, headers={"Content-Type": "application/json"})
     # ~1 tok/s worst case + prompt processing headroom, capped at 15 min.
     timeout = min(900, 60 + max_tokens)
     t0 = time.time()
@@ -113,6 +142,16 @@ def chat_stream(message=None, max_tokens=256, temperature=0.7, messages=None):
     """Streaming chat. Yields {"token": str} per token, then a final
     {"done": True, "tokens": N, "elapsed_ms": M, "ttft_ms": T}.
     Raises TFError like chat_reply."""
+    if not is_mock():
+        _acquire_gen()
+    try:
+        yield from _chat_stream_locked(message, max_tokens, temperature, messages)
+    finally:
+        if not is_mock() and _gen_lock.locked():
+            _gen_lock.release()
+
+
+def _chat_stream_locked(message, max_tokens, temperature, messages):
     if is_mock():
         for tok in ["[mock] ", "The capital ", "of France ", "is Paris."]:
             time.sleep(0.05)
@@ -128,7 +167,7 @@ def chat_stream(message=None, max_tokens=256, temperature=0.7, messages=None):
         "stream": True,
         "stream_options": {"include_usage": True},
     }).encode("utf-8")
-    req = urllib.request.Request(CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(_chat_url(), data=payload, headers={"Content-Type": "application/json"})
     t0 = time.time()
     tokens = 0
     ttft_ms = None

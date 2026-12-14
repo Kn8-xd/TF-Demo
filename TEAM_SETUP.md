@@ -85,7 +85,7 @@ If you'd rather run it from VS Code instead of a plain terminal, it works the sa
 
 - `python tetherflow.py doctor` — Runs 10 health checks (Python, config, ADB, phone, temperature, ports, server, phone files, model, logs). If it says 10/10 PASS, you're good to go. Run this first whenever something seems wrong.
 - `python tetherflow.py fit --model 3B` — Asks the planner: does the 3B model fit, and how will it be split? It prints the answer (fits on the laptop, fits split across laptop + phone, or doesn't fit) and the reason. This doesn't start anything — it's just a check.
-- `python tetherflow.py up --model 3B` — Starts everything: checks the plan, starts the server on the phone, connects over USB, starts the AI server on the laptop, and proves the phone is doing work. When you see `READY: http://127.0.0.1:8080` and `proof: phone holds ~568 MB`, it's running. Open that link in your browser to chat with the model. (It takes about a minute to load — that's normal.) An extra terminal tab also opens with `up` — that is the watchdog keeping the phone server alive, leave it alone.
+- `python tetherflow.py up --model 3B` — Starts everything: checks the plan, starts the server on the phone, connects over USB, starts the AI server on the laptop, and proves the phone is doing work. When you see `READY: http://127.0.0.1:8080` and `proof: phone holds ~160 MB` (3 forced layers on a GPU laptop; more on CPU-only), it's running. For the dashboard (model dropdown, live tok/s, chat), double-click `start.bat` and use http://127.0.0.1:8000/ — models can live in any folder via **+ Folder**. (It takes about a minute to load — that's normal.) An extra terminal tab also opens with `up` — that is the watchdog keeping the phone server alive, leave it alone.
 - `python tetherflow.py down` — Stops everything the `up` command started and frees the ports. Always run this when you're done.
 - `python tetherflow.py status` — Shows whether the stack is up or down.
 
@@ -95,7 +95,7 @@ You're testing, not coding. Here's what helps most:
 
 1. Run `doctor` — does it say 10/10? If not, copy the exact output and send it to Ashrafullah.
 2. Run `up --model 3B` — does it reach READY? How long did it take? Copy the full output.
-3. Open http://127.0.0.1:8080 in your browser and ask the model a few questions. Does it answer? Is it slow? Does it make sense?
+3. Open the dashboard (start.bat → http://127.0.0.1:8000/) and ask the model a few questions in the built-in chat. Does it answer? Is it slow? Does it make sense?
 4. Run `down` — does it say "down: clean"?
 5. If anything fails, don't try to fix the code. Copy the exact error message (the full text) and send it to Ashrafullah along with what you were doing when it happened.
 

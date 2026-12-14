@@ -56,10 +56,11 @@ def t_7b():
     assert p.fit == "fits_laptop", p.fit
     _check_invariants(p)
 def t_14b_now():
-    # Batch A planner: VRAM credited, phone takes only the minimum.
-    # At current RAM the 14B now fits split (it did not under old math).
+    # Batch A + audit2 C4 planner: GPU weights live in VRAM, RAM only
+    # holds CPU layers + KV. At current RAM the 14B fits the laptop
+    # alone on paper; execution still forces phone layers for the demo.
     p = plan_split(_info("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf", 8.5, 48, 5120, 40, 8), lap_now, phone_now, gpu, cfg, ctx=2048)
-    assert p.fit == "fits_split", p.fit
+    assert p.fit in ("fits_laptop", "fits_split"), p.fit
     phone_layers = sum(a.layer_count for a in p.assignments if a.compute == "phone")
     assert 0 <= phone_layers <= 24, "phone cap broken: " + str(phone_layers)
     _check_invariants(p)
@@ -95,7 +96,7 @@ def t_bad_file():
 
 check("3B fits_laptop GPU", t_3b)
 check("7B fits_laptop", t_7b)
-check("14B fits_split at current RAM (Batch A planner)", t_14b_now)
+check("14B fits at current RAM (C4 planner)", t_14b_now)
 check("14B does_not_fit at low RAM", t_14b_low)
 check("14B fits at high RAM, phone capped", t_14b_high)
 check("70B does_not_fit", t_70b)

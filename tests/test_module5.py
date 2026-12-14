@@ -147,6 +147,12 @@ ok("chat after stop handled")
 assert client.post("/api/chat", json={"message": "hi", "max_tokens": 99999}).status_code == 422
 assert client.post("/api/chat", json={}).status_code == 422
 assert client.get("/api/fit", params={"model": "../etc"}).status_code == 422
+for bad_origin in ("https://evil.example", "http://127.0.0.1.evil.com",
+                   "http://localhost.evil.com", "http://127.0.0.1@evil.com",
+                   "http://127.0.0.1:9999"):
+    r = client.post("/api/stop", json={}, headers={"Origin": bad_origin})
+    assert r.status_code == 403, (bad_origin, r.status_code)
+assert client.post("/api/start", json={"model": "3B", "tensor_split": "9,9"}).status_code == 422
 r = client.post("/api/stop", json={}, headers={"Origin": "https://evil.example"})
 assert r.status_code == 403 and r.json()["error"] == "TF-API-006"
 assert client.get("/docs").status_code == 404
