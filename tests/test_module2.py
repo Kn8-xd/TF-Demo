@@ -56,14 +56,24 @@ def t_7b():
     assert p.fit == "fits_laptop", p.fit
     _check_invariants(p)
 def t_14b_now():
+    # Batch A planner: VRAM credited, phone takes only the minimum.
+    # At current RAM the 14B now fits split (it did not under old math).
     p = plan_split(_info("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf", 8.5, 48, 5120, 40, 8), lap_now, phone_now, gpu, cfg, ctx=2048)
+    assert p.fit == "fits_split", p.fit
+    phone_layers = sum(a.layer_count for a in p.assignments if a.compute == "phone")
+    assert 0 <= phone_layers <= 24, "phone cap broken: " + str(phone_layers)
+    _check_invariants(p)
+def t_14b_low():
+    lap_low = _dev("laptop", "laptop", 2.5, 1.0)
+    phone_low = _dev("MOCKPHONE01", "phone", 2.0, 1.0, total=7.34)
+    p = plan_split(_info("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf", 8.5, 48, 5120, 40, 8), lap_low, phone_low, gpu, cfg, ctx=2048)
     assert p.fit == "does_not_fit", p.fit
     _check_invariants(p)
 def t_14b_high():
     p = plan_split(_info("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf", 8.5, 48, 5120, 40, 8), lap_high, phone_high, gpu, cfg, ctx=2048)
-    assert p.fit == "fits_split", p.fit
-    assert any(a.compute == "phone" for a in p.assignments), "no phone layers"
-    assert max(a.layer_count for a in p.assignments if a.compute == "phone") <= 24, "phone cap broken"
+    assert p.fit in ("fits_split", "fits_laptop"), p.fit
+    phone_layers = sum(a.layer_count for a in p.assignments if a.compute == "phone")
+    assert phone_layers <= 24, "phone cap broken"
     _check_invariants(p)
 def t_70b():
     p = plan_split(_info("models/Qwen2.5-72B-Instruct-Q4_K_M.gguf", 40.0, 80, 8192, 64, 8), lap_high, phone_high, gpu, cfg, ctx=2048)
@@ -85,8 +95,9 @@ def t_bad_file():
 
 check("3B fits_laptop GPU", t_3b)
 check("7B fits_laptop", t_7b)
-check("14B does_not_fit at current RAM", t_14b_now)
-check("14B fits_split at high RAM", t_14b_high)
+check("14B fits_split at current RAM (Batch A planner)", t_14b_now)
+check("14B does_not_fit at low RAM", t_14b_low)
+check("14B fits at high RAM, phone capped", t_14b_high)
 check("70B does_not_fit", t_70b)
 check("bad file fail-fast TF-PLAN-001/002", t_bad_file)
 print(f"{sum(1 for _, ok, _ in checks if ok)}/{len(checks)} checks PASS")

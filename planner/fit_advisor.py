@@ -28,8 +28,26 @@ def fit_model(model_path, ctx=None, cpu_only=False):
     # launched from another directory, while doctor still passed.
     cfg = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
     ctx = int(ctx or cfg["planner"].get("context_length", 2048))
-    info = read_gguf_info(model_path)
-    if os.environ.get("TETHERFLOW_MOCK") in ("1", "2"):  # hermetic fast mock
+    mock = os.environ.get("TETHERFLOW_MOCK") in ("1", "2")
+    try:
+        info = read_gguf_info(model_path)
+    except (FileNotFoundError, ValueError):
+        if not mock:
+            raise
+        # Hermetic mock (Batch H): no model file needed. Known shapes
+        # by name token; default is the 3B shape.
+        name = Path(model_path).name
+        shapes = {"14B": (8.5, 48, 5120, 40, 8), "7B": (4.68, 28, 3584, 28, 4),
+                  "3B": (1.797, 36, 2048, 16, 2)}
+        size_gb, layers, emb, heads, kv = next(
+            (v for k, v in shapes.items() if k in name), shapes["3B"])
+        info = {"path": str(model_path), "file_size_gb": size_gb,
+                "file_size_bytes": int(size_gb * 1024 ** 3),
+                "architecture": "qwen2", "block_count": layers,
+                "embedding_length": emb, "context_length": 32768,
+                "feed_forward_length": 11008, "head_count": heads,
+                "head_count_kv": kv, "file_type": 15}
+    if mock:  # hermetic fast mock
         laptop, phone, gpu = _mock_devices()
     else:
         laptop = probe_laptop(cfg)

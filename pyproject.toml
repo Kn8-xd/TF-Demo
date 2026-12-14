@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tetherflow"
+version = "0.2.0"
+description = "Split a large LLM across a laptop and an Android phone over USB (llama.cpp RPC). No root, no cloud."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi==0.165.0",
+    "uvicorn==0.55.0",
+    "pydantic==2.14.4",
+    "psutil==7.2.2",
+    "gguf==0.19.0",
+    "httpx==0.29.0",
+]

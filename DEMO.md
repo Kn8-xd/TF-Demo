@@ -1,0 +1,50 @@
+# TetherFlow demo runbook (HackWithAditya, Dec 18-20)
+
+## Morning-of checklist (15 min, before judges)
+
+1. Laptop plugged in, Battery Saver OFF, Windows Update paused.
+2. Close browser tabs except ONE dashboard tab. Free RAM is fit headroom.
+3. Phone charged >60%, USB Debugging on, cable that worked in rehearsal.
+4. `python tetherflow.py doctor --model 14B` — all PASS (fit-params WARN is OK).
+5. One full rehearsal: `up --model 14B`, one chat, `bench`, `down`.
+6. Dashboard: Demo-safe ON (effects off, Ink, 14B), Presenter mode tested once.
+7. Airplane mode ON for the demo itself — proves offline. (Turn it on
+   AFTER rehearsal; ADB over USB does not need network.)
+8. Backup video on the desktop, bench JSON from rehearsal open in a tab.
+
+## The 90-second script
+
+1. **Hook (10s):** "This 14B model needs 8.5 GB. My laptop can't spare
+   it. This old phone can." Show preflight: fits_split, phone connected.
+2. **Start (live):** press Start in Presenter. Narrate the split map:
+   "The planner probed real RAM on both devices and wrote this split."
+   Point at the proof line / phone layers when READY lands.
+3. **Chat (30s):** preset "Where are you running?" — watch tok/s move,
+   tokens crossing the tether. Then one judge prompt if offered.
+4. **Proof (20s):** phone RAM bar + temp live; `bench` median number;
+   "capacity, not speed — the phone is the bottleneck and that's the
+   honest trade: a model that didn't fit at all now runs."
+5. **Close (10s):** Stop. "Down cleans up everything, phone back to
+   normal, no root, no app, no cloud."
+
+## Fallback ladder (in order, no panic)
+
+1. 14B fit fails (RAM) -> Free RAM tool, retry once.
+2. Still fails -> 3B split demo (same story, proven 10.95 tok/s).
+3. Phone dies/unplugs -> watchdog alert shows; `down`, re-plug, `up`.
+   If no recovery in 60s -> cpu-only 3B + bench evidence + video.
+4. Dashboard dies -> CLI is the product: doctor/up/bench/down in terminal.
+5. Everything dies -> backup video + bench JSON + architecture talk.
+
+## Numbers to have ready (viva)
+
+- Split semantics: -ngl = offloaded layers (GPU+phone), tensor-split
+  divides offloaded layers [phone, GPU]; remainder on laptop CPU.
+- Why USB not Wi-Fi: latency + reliability; phone CPU is the bottleneck,
+  not bandwidth (M51 USB 2.0 is enough).
+- Why b12887 pinned: RPC protocol must match both sides; build stamp on
+  the phone catches stale binaries.
+- Planner minimizes phone layers: phone only takes what laptop RAM
+  cannot hold (capped 50%).
+- Measured: 3B split 10.95 tok/s median, TTFT ~0.5s, up 14.5-16.9s,
+  doctor 3.0s, phone proof 162 MB (3 layers) / 567 MB (12 layers).

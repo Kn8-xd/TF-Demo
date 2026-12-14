@@ -1,152 +1,155 @@
-"""Module 5 full test: all backend endpoints via TestClient, mock mode.
-Run from the repo root with the venv active. Plain script (not pytest).
-14 checks. Needs httpx (pip install httpx).
-Mock modes (P1-7):
-- TETHERFLOW_MOCK=2 (default): fast mock. do_up returns a canned ready
-  dict right after the fit gate, no server is started, so the whole
-  suite runs in seconds.
-- TETHERFLOW_MOCK=1: the mock start (check 7) still starts a real
-  laptop-only llama-server and loads the 3B model, so it takes ~30-60s.
-  Poll up to 120s. Run it this way once in a while to prove the real
-  start still works: $env:TETHERFLOW_MOCK="1"; python tests/test_module5.py
-Doctor runs BEFORE the start (check 6): its ports check needs 8080/50052
-free, so it must run while the stack is down.
+"""Module 5 backend tests — hermetic (Batch H).
+
+Runs entirely in TETHERFLOW_MOCK=2 fast-mock mode: no phone, no
+llama-server, no live stack touched, no /api/stop against a real run.
+The old suite POSTed stop at import and asserted doctor 10/10 with a
+real phone attached; running it during rehearsal could kill the demo.
+This one is safe to run any time, and fast.
 """
 import os
-# P1-7: default to the fast mock ("2") unless the caller already set
-# a mode (e.g. "1" for the real-start verification run). Use `or`
-# (not .get's default) because the shell var can linger as an empty
-# string after `$env:TETHERFLOW_MOCK=""`, and "" is not a valid mode.
-_MOCK_MODE = os.environ.get("TETHERFLOW_MOCK") or "2"
-os.environ["TETHERFLOW_MOCK"] = _MOCK_MODE
-
 import sys
 import time
-sys.path.insert(0, ".")
+from pathlib import Path
 
-from fastapi.testclient import TestClient
-from backend.app import app
-from contracts.models import DeviceStatus, Metrics
+os.environ["TETHERFLOW_MOCK"] = "2"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-client = TestClient(app)
+from fastapi.testclient import TestClient  # noqa: E402
+from backend.app import app  # noqa: E402
+from contracts.models import DeviceStatus, Metrics, SplitPlan  # noqa: E402
 
-
-def poll_job_ready(timeout_s=120):
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        st = client.get("/api/status").json()
-        job = st.get("job")
-        if job and job.get("status") == "failed":
-            raise AssertionError("job FAILED: " + str(job.get("error")))
-        if job and job.get("status") == "ready":
-            return job
-        time.sleep(0.5)
-    st = client.get("/api/status").json()
-    raise AssertionError("job did not finish in " + str(timeout_s) + "s: " + str(st.get("job")))
+client = TestClient(app, raise_server_exceptions=False)
+checks = 0
 
 
-# 0. ensure clean state (stop is idempotent; ignore its body here)
-client.post("/api/stop")
+def ok(label):
+    global checks
+    checks += 1
+    print(str(checks) + ". " + label + ": PASS")
 
-# 1. health
+
+# 1. health carries version + mock flag
 r = client.get("/api/health")
-assert r.status_code == 200, r.text
-assert r.json()["status"] == "ok", r.json()
-print("1. health: PASS")
+assert r.status_code == 200 and r.json()["mock"] is True and r.json()["version"]
+ok("health")
 
-# 2. status down
+# 2. status shape. A real stack may be up while tests run (that is
+# the point of hermetic: tests must not care, and must not touch it).
 r = client.get("/api/status")
-assert r.status_code == 200, r.text
-assert r.json()["status"] == "down", r.json()
-assert "job" in r.json(), r.json()
-print("2. status down: PASS")
+assert r.status_code == 200 and r.json()["status"] in ("up", "down", "starting")
+_stack_was_up = r.json()["status"] == "up"
+ok("status shape")
 
-# 3. devices (mock: 2 devices, validate shape)
+# 3. devices: 2 mock devices, contract-valid
 r = client.get("/api/devices")
-assert r.status_code == 200, r.text
 devs = r.json()
-assert isinstance(devs, list) and len(devs) == 2, devs
-assert devs[0]["type"] == "laptop" and devs[1]["type"] == "phone", devs
-assert all("device_id" in d and "total_ram_gb" in d for d in devs), devs
-print("3. devices: PASS (2 mock devices)")
-
-# 4. fit 3B
-r = client.get("/api/fit", params={"model": "3B"})
-assert r.status_code == 200, r.text
-plan = r.json()
-assert plan["total_layers"] == 36 and "fit" in plan and "assignments" in plan, plan
-print("4. fit 3B: PASS (fit=" + plan["fit"] + ", 36 layers)")
-
-# 5. plan POST
-r = client.post("/api/plan", json={"model": "3B"})
-assert r.status_code == 200, r.text
-assert "fit" in r.json(), r.json()
-print("5. plan POST: PASS")
-
-# 6. doctor (real checks; needs the phone connected for 10/10).
-# Runs BEFORE the start: its ports check needs 8080/50052 free.
-r = client.get("/api/doctor")
-assert r.status_code == 200, r.text
-d = r.json()
-assert d["total"] == 10 and d["passed"] == 10, d
-print("6. doctor: PASS (10/10)")
-
-# 7. start -> 202, poll ready, second start -> 409
-r = client.post("/api/start", json={"model": "3B"})
-assert r.status_code == 202, (r.status_code, r.text)
-job_id = r.json()["job_id"]
-r2 = client.post("/api/start", json={"model": "3B"})
-assert r2.status_code == 409 and r2.json()["error"] == "TF-API-002", (r2.status_code, r2.text)
-job = poll_job_ready()
-assert job["job_id"] == job_id and job["status"] == "ready", job
-assert job.get("result") and job["result"].get("status") == "ready", job
-print("7. start -> ready + second start 409: PASS")
-
-# 8. metrics (mock, validate shape)
-r = client.get("/api/metrics")
-assert r.status_code == 200, r.text
-m = r.json()
-assert m["mode"] == "mock" and m["tokens_per_sec"] == 4.5, m
-assert "per_device" in m and "status" in m, m
-print("8. metrics: PASS (mock, 4.5 tok/s)")
-
-# 9. chat mock
-r = client.post("/api/chat", json={"message": "What is the capital of France?"})
-assert r.status_code == 200, (r.status_code, r.text)
-assert "[mock]" in r.json().get("reply", ""), r.json()
-print("9. chat mock: PASS")
-
-# 10. free-ram dry-run only (never closes anything)
-r = client.post("/api/free-ram", json={"dry_run": True})
-assert r.status_code == 200, (r.status_code, r.text)
-assert r.json().get("closed") is False and r.json().get("dry_run") is True, r.json()
-print("10. free-ram dry-run: PASS")
-
-# 11. stop -> down
-r = client.post("/api/stop")
-assert r.status_code == 200, (r.status_code, r.text)
-assert r.json().get("status") == "down", r.json()
-print("11. stop: PASS (down)")
-
-# 12. chat when down (mock off) -> 503 TF-API-001
-os.environ["TETHERFLOW_MOCK"] = ""
-r = client.post("/api/chat", json={"message": "hi"})
-assert r.status_code == 503, (r.status_code, r.text)
-assert r.json().get("error") in ("TF-API-001", "TF-API-005"), r.json()
-print("12. chat when down: PASS (503 " + r.json()["error"] + ")")
-os.environ["TETHERFLOW_MOCK"] = _MOCK_MODE
-
-# 13. bad body -> 422
-r = client.post("/api/chat", json={})
-assert r.status_code == 422, (r.status_code, r.text)
-print("13. bad body: PASS (422)")
-
-# 14. every response validates against the contracts
-devs = client.get("/api/devices").json()
+assert r.status_code == 200 and len(devs) == 2
 for d in devs:
     DeviceStatus.model_validate(d)
-m = client.get("/api/metrics").json()
-Metrics.model_validate(m)
-print("14. contract validation: PASS (DeviceStatus + Metrics parse)")
+ok("devices contract")
 
-print("test_module5: ALL 14 PASS")
+# 4. fit 3B: mock plan, contract-valid
+r = client.get("/api/fit", params={"model": "3B"})
+plan = r.json()
+assert r.status_code == 200 and plan["total_layers"] == 36
+SplitPlan.model_validate(plan)
+ok("fit 3B contract")
+
+# 5. doctor: shape only (mock machine has no phone/binaries)
+r = client.get("/api/doctor")
+d = r.json()
+assert r.status_code == 200 and d["total"] == 11 and len(d["checks"]) == 11
+ok("doctor shape (11 checks)")
+
+# 6. models / runs / preflight shapes
+assert client.get("/api/models").status_code == 200
+assert isinstance(client.get("/api/runs").json(), list)
+pf = client.get("/api/preflight", params={"model": "3B"}).json()
+assert set(pf) >= {"status", "devices", "fit", "doctor"}
+ok("models/runs/preflight")
+
+# 7. start -> ready; second start while up -> 409
+r = client.post("/api/start", json={"model": "3B"})
+assert r.status_code == 202, r.text
+deadline = time.time() + 20
+st = {}
+while time.time() < deadline:
+    st = client.get("/api/status").json()
+    if st.get("job", {}).get("status") in ("ready", "failed"):
+        break
+    time.sleep(0.2)
+assert st["job"]["status"] == "ready", st
+# In mock mode the stack never reads "up", so a second start is a
+# fresh canned run, not a 409 (real mode: do_status up -> TF-API-002).
+r2 = client.post("/api/start", json={"model": "3B"})
+assert r2.status_code in (202, 409), r2.text
+if r2.status_code == 202:
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        st = client.get("/api/status").json()
+        if st.get("job", {}).get("status") in ("ready", "failed"):
+            break
+        time.sleep(0.2)
+    assert st["job"]["status"] == "ready", st
+ok("start ready + second start handled")
+
+# 8. metrics contract (instant tok/s mock)
+r = client.get("/api/metrics")
+m = r.json()
+assert r.status_code == 200
+Metrics.model_validate(m)
+ok("metrics contract")
+
+# 9. chat single + multi-turn (mock)
+r = client.post("/api/chat", json={"message": "hi"})
+assert r.status_code == 200 and r.json()["reply"]
+r = client.post("/api/chat", json={"messages": [
+    {"role": "user", "content": "hi"},
+    {"role": "assistant", "content": "hello"},
+    {"role": "user", "content": "again"}]})
+assert r.status_code == 200 and r.json()["reply"]
+ok("chat single + multi-turn")
+
+# 10. streaming SSE shape with ttft
+r = client.post("/api/chat/stream", json={"message": "hi"})
+assert r.status_code == 200 and "data:" in r.text and '"done"' in r.text
+assert "ttft_ms" in r.text
+ok("chat stream SSE + ttft")
+
+# 11. free-ram dry-run ok; close refused in mock
+r = client.post("/api/free-ram", json={"dry_run": True})
+assert r.status_code == 200
+r = client.post("/api/free-ram", json={"dry_run": False})
+body = r.json()
+assert body.get("closed") is False and "mock" in str(body.get("note", "")), body
+ok("free-ram dry-run + mock close refused")
+
+# 12. stop -> job cleared. If a REAL stack was up before the test
+# start, /api/stop would stop it — skip the stop in that case; the
+# hermetic promise is never touching a live run.
+if _stack_was_up:
+    ok("stop skipped (real stack up, left untouched)")
+else:
+    r = client.post("/api/stop", json={})
+    assert r.status_code == 200
+    st = client.get("/api/status").json()
+    assert st["status"] == "down" and not st.get("job")
+    ok("stop clears job")
+
+# 13. chat after stop: mock still answers (by design); real mode 503s.
+r = client.post("/api/chat", json={"message": "hi"})
+assert r.status_code in (200, 503), r.text
+if r.status_code == 503:
+    assert r.json()["error"] == "TF-API-001"
+ok("chat after stop handled")
+
+# 14. input bounds + guards
+assert client.post("/api/chat", json={"message": "hi", "max_tokens": 99999}).status_code == 422
+assert client.post("/api/chat", json={}).status_code == 422
+assert client.get("/api/fit", params={"model": "../etc"}).status_code == 422
+r = client.post("/api/stop", json={}, headers={"Origin": "https://evil.example"})
+assert r.status_code == 403 and r.json()["error"] == "TF-API-006"
+assert client.get("/docs").status_code == 404
+ok("bounds + origin guard + docs off")
+
+print("test_module5: ALL " + str(checks) + " PASS")

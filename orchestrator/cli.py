@@ -55,6 +55,9 @@ def resolve_model(name):
         raise TFError("TF-PLAN-001", "model file not found: " + str(p),
                       "put the .gguf in " + str(models_dir) + " or pass --model 3B / 7B / 14B.")
     matches = sorted(models_dir.glob("*" + name + "*.gguf"))
+    if not matches and os.environ.get("TETHERFLOW_MOCK") in ("1", "2"):
+        # Hermetic mock (Batch H): synthetic path, fit_model fakes the rest.
+        return models_dir / ("Qwen2.5-" + name.upper() + "-Instruct-Q4_K_M.gguf")
     if matches:
         # P2-3 (B11): don't silently pick one when several files match.
         if len(matches) > 1:
@@ -472,7 +475,8 @@ def do_up(args):
         code = m.group(0) if m else "TF-API-000"
         raise TFError(code, str(e), "Check the model file and context, then retry.")
     print("fit: " + plan["fit"] + " - " + plan["reason"] + " [" + _t() + "]")
-    ok, detail = model_integrity(model)
+    _any_mock = mock or os.environ.get("TETHERFLOW_MOCK") == "2"
+    ok, detail = (True, "mock") if _any_mock else model_integrity(model)
     if not ok:
         raise TFError("TF-PLAN-004", "Model file problem: " + detail,
                       "Re-download the exact file; do not rename a partial download.")
