@@ -31,20 +31,27 @@ def fit_params_exe():
 def port_in_use(port):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        s.settimeout(1)
         return s.connect_ex(("127.0.0.1", port)) == 0
     finally:
         s.close()
 
 
 def new_run_dir():
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    # PID suffix: two ups in the same second (CLI + backend) must not
+    # share a run dir and overwrite each other's logs (audit I7).
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + str(os.getpid())
     d = RUN_ROOT / stamp
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    # Atomic write (audit I7): watchdog/backend read this file every
+    # 1-2s; an in-place write can be read torn and treated as "down".
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
 
 
 def load_state():
@@ -86,7 +93,7 @@ def _process_image_name(pid):
     try:
         out = subprocess.run(
             ["tasklist", "/FI", "PID eq " + str(pid), "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
         )
     except Exception:
         return None

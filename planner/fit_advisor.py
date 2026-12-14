@@ -1,5 +1,6 @@
-﻿"""Fit advisor: GGUF + probe + GPU + split, prints SplitPlan."""
+"""Fit advisor: GGUF + probe + GPU + split, prints SplitPlan."""
 import os, sys, json, time
+from pathlib import Path
 from config_loader import load_config
 from planner.gguf_reader import read_gguf_info
 from planner.device_probe import probe_laptop, probe_phone
@@ -11,19 +12,21 @@ def _mock_devices():
     now = int(time.time())
     laptop = DeviceStatus(device_id="laptop", type="laptop", model="mock", os="mock",
         total_ram_gb=15.65, free_ram_gb=11.1, usable_ram_gb=9.6,
-        cpu="mock", cpu_cores=12, temperature_c=None, battery_pct=None, charging=None,
+        cpu="mock", cpu_cores=8, temperature_c=None, battery_pct=None, charging=None,
         connection="connected", transport="mock", last_seen_unix=now,
         warnings=[], gpu_name="NVIDIA GeForce RTX 4050 Laptop GPU", gpu_vram_total_gb=6.0, gpu_vram_free_gb=5.78, gpu_available=True)
     phone = DeviceStatus(device_id="mock-phone", type="phone", model="mock", os="mock",
         total_ram_gb=7.34, free_ram_gb=4.57, usable_ram_gb=3.57,
-        cpu="mock", cpu_cores=8, temperature_c=None, battery_pct=None, charging=None,
+        cpu="mock", cpu_cores=6, temperature_c=None, battery_pct=None, charging=None,
         connection="connected", transport="mock", last_seen_unix=now,
         warnings=[])
     gpu = {"gpu_available": True, "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU", "gpu_vram_total_gb": 6.0, "gpu_vram_free_gb": 5.78}
     return laptop, phone, gpu
 
 def fit_model(model_path, ctx=None, cpu_only=False):
-    cfg = load_config()
+    # Repo-anchored (audit I2): relative load died when uvicorn was
+    # launched from another directory, while doctor still passed.
+    cfg = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
     ctx = int(ctx or cfg["planner"].get("context_length", 2048))
     info = read_gguf_info(model_path)
     if os.environ.get("TETHERFLOW_MOCK") == "1":

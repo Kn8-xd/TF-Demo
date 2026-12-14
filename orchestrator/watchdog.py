@@ -46,7 +46,7 @@ def _record_own_pid(state):
 
 def main():
     try:
-        config = load_config()
+        config = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
     except Exception:
         return 0
     state = pm.load_state()

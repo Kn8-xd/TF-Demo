@@ -88,7 +88,11 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048):
             assignments = [SplitAssignment(device="laptop", device_id="laptop", layer_start=0, layer_end=total_layers-1, layer_count=total_layers, est_ram_gb=round(_range_gb(gbs, 0, total_layers-1) + overhead, 2), compute="cpu")]
             reason = f"Fits on laptop alone: needs {total_est}GB, laptop usable {laptop_usable}GB."
         return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit=fit, assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings, calibration=None, created_at_unix=int(time.time()))
-    pooled = laptop_usable + phone_usable
+    # Pooled capacity credits usable VRAM: GPU-resident weights do not
+    # also need RAM residency. Without this the gate double-counted GPU
+    # layers and rejected splits that physically fit (audit 2026-12-14).
+    # Per-device overflow checks below remain the real guard.
+    pooled = laptop_usable + phone_usable + max(0.0, gpu_free - gpu_headroom)
     if total_est > pooled:
         fit = "does_not_fit"
         reason = f"Does not fit pooled: needs {total_est}GB, pooled usable {round(pooled,2)}GB (laptop {laptop_usable} + phone {phone_usable}). Try smaller model, Q3 quant, ctx 2048, or close apps to free RAM."
@@ -96,22 +100,22 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048):
         laptop_layers = remaining - phone_layers
         assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone)
         return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit=fit, assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings + ["Plan shown is unsafe - do not run it."], calibration=None, created_at_unix=int(time.time()))
-    if pooled > 0:
-        phone_share = phone_usable / pooled if phone else 0.0
-    else:
-        phone_share = 0.0
-    phone_layers = 0 if phone is None else min(max_phone_layers, int(round(remaining * phone_share)))
-    laptop_layers = remaining - phone_layers
-    if phone is not None and _range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1) > laptop_usable and phone_layers < max_phone_layers:
-        # shift layers to phone until laptop CPU fits, up to cap
-        while laptop_layers > 0 and phone_layers < max_phone_layers and _range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1) > laptop_usable:
+    # Minimum phone layers (audit 2026-12-14): phone compute is the
+    # bottleneck and every phone layer crosses USB at load, so the phone
+    # takes only what the laptop cannot hold (CPU weights + KV), up to
+    # the share cap. The old RAM-share split gave the phone far more.
+    phone_layers = 0
+    laptop_layers = remaining
+    if phone is not None:
+        while (laptop_layers > 0 and phone_layers < max_phone_layers
+               and _range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1) + ctx_gb > laptop_usable):
             phone_layers += 1
             laptop_layers -= 1
     gpu_gb = round(_range_gb(gbs, 0, gpu_layers-1) + overhead, 2) if gpu_layers > 0 else 0.0
     cpu_gb = round(_range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1), 2) if laptop_layers > 0 else 0.0
     phone_gb = round(_range_gb(gbs, gpu_layers + laptop_layers, total_layers-1), 2) if phone_layers > 0 else 0.0
     overflow = None
-    if cpu_gb > laptop_usable + 0.05:
+    if cpu_gb + ctx_gb > laptop_usable + 0.05:
         overflow = f"laptop CPU needs {cpu_gb}GB but usable is {laptop_usable}GB"
     elif phone_gb > phone_usable + 0.05:
         overflow = f"phone needs {phone_gb}GB but usable is {phone_usable}GB"

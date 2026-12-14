@@ -132,75 +132,117 @@ def _push_phone_binaries(config):
     adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
 
 
-def phone_layers_for(plan, total_layers, model_path, config):
-    """Layers forced onto the phone when the planner puts everything on
-    the GPU (a 3B fits the laptop alone, so the run would never cross
-    USB). Capped by phone free RAM and by max_phone_share_pct."""
-    for a in plan.get("assignments", []):
-        if a.get("device") == "phone":
-            phone_layers = a.get("layer_count", 0)
-            if phone_layers > 0:
-                return phone_layers
-    # Speed (2026-12-09): force 1/6 of the layers, not 1/3. The phone still
-    # holds real layers and computes them (proof intact), but the USB transfer
-    # is half the size, so `up` starts much faster. The 14B still gets its
-    # planner-assigned phone layers (it needs them to fit); this only trims
-    # the forced demo split for models that fit the laptop alone (3B).
-    forced = total_layers // 6
-    max_share = int(total_layers * config["planner"]["max_phone_share_pct"] / 100)
-    forced = min(forced, max_share)
+def _validate_tensor_split(raw):
+    """Parse + validate a --tensor-split override BEFORE any phone setup
+    (audit I11: it used to be checked after push/temp/ports, and 0,1 /
+    1,0 were accepted). Returns (phone_frac, gpu_frac) or None."""
+    if not raw:
+        return None
+    parts = raw.split(",")
+    if len(parts) != 2:
+        raise TFError("TF-ORCH-014", "--tensor-split needs two fractions (phone,laptop), e.g. 0.333,0.667.",
+                      "Run: python tetherflow.py up --model 3B --tensor-split 0.333,0.667")
     try:
-        free_bytes = adb.phone_free_gb(config) * 1024 ** 3
-        bytes_per_layer = model_path.stat().st_size / total_layers
-        ram_cap = int(free_bytes * 0.8 / bytes_per_layer)
-        forced = min(forced, ram_cap)
-    except TFError:
-        pass  # phone unreadable here; the device check already said so
-    if forced <= 0:
-        raise TFError("TF-ORCH-013", "The phone has no free RAM for even one layer.",
-                      "close apps on the phone, then retry.")
-    print("note: planner put all " + str(total_layers) + " layers on the GPU; "
-          "forcing " + str(forced) + " onto the phone so the run crosses USB.")
-    return forced
+        vals = [float(x) for x in parts]
+    except ValueError:
+        raise TFError("TF-ORCH-014", "--tensor-split fractions must be numbers, e.g. 0.333,0.667.",
+                      "Run: python tetherflow.py up --model 3B --tensor-split 0.333,0.667")
+    if abs(sum(vals) - 1.0) > 0.01 or any(v <= 0 or v >= 1 for v in vals):
+        raise TFError("TF-ORCH-014", "--tensor-split fractions must be between 0 and 1 (exclusive) and sum to 1.",
+                      "Run: python tetherflow.py up --model 3B --tensor-split 0.333,0.667")
+    return vals[0], vals[1]
 
 
-def _actual_assignments(plan, phone_layers, total_layers):
-    """Rebuild the layer assignments to match the ACTUAL split the server
-    runs, not just the planner's. The planner assigns 0 phone layers when
-    a model fits the laptop alone (3B), but do_up forces phone_layers onto
-    the phone so the run crosses USB. run.json and the do_up return must
-    record the real split, or telemetry/the dashboard shows the phone
-    holding 0 layers when it really holds phone_layers. Returns the
-    planner's assignments unchanged when phone_layers <= 0 (no split)."""
+def execution_split(plan, total_layers, model_path, config):
+    """Derive what llama-server actually runs from the planner's 3-way plan.
+
+    Audit C1 (2026-12-14): the old code ran -ngl <total> with a 2-way
+    tensor-split, silently dropping the planner's laptop-CPU assignment
+    and stuffing every non-phone layer into VRAM — the 14B passed the
+    fit gate, then died loading. Correct semantics: -ngl is the number
+    of OFFLOADED layers (GPU + phone); the remainder stays on laptop
+    CPU; --tensor-split fractions divide the offloaded layers between
+    devices in order [RPC/phone, CUDA/laptop] (calibrated 2026-12-02).
+
+    When the planner gives the phone 0 layers (model fits the laptop),
+    force a few layers across USB so the run genuinely splits and the
+    proof means something. Returns (phone, gpu, cpu, ngl, split_arg).
+    """
+    gpu = cpu = phone = 0
+    for a in plan.get("assignments", []):
+        n = int(a.get("layer_count", 0))
+        if a.get("device") == "phone":
+            phone += n
+        elif a.get("compute") == "gpu":
+            gpu += n
+        else:
+            cpu += n
+    if phone == 0:
+        # Speed: a handful of layers proves the crossing; every forced
+        # layer is USB transfer at load + phone compute per token.
+        forced = max(2, total_layers // 12)
+        max_share = int(total_layers * config["planner"]["max_phone_share_pct"] / 100)
+        forced = min(forced, max_share)
+        try:
+            free_bytes = adb.phone_free_gb(config) * 1024 ** 3
+            bytes_per_layer = model_path.stat().st_size / total_layers
+            ram_cap = int(free_bytes * 0.8 / bytes_per_layer)
+            forced = min(forced, ram_cap)
+        except TFError:
+            pass  # phone unreadable here; the device check already said so
+        if forced <= 0:
+            raise TFError("TF-ORCH-013", "The phone has no free RAM for even one layer.",
+                          "close apps on the phone, then retry.")
+        take_gpu = min(forced, gpu)
+        gpu -= take_gpu
+        cpu -= (forced - take_gpu)
+        phone = forced
+        print("note: planner fits this model on the laptop; forcing " + str(forced) +
+              " layers onto the phone so the run crosses USB.")
+    ngl = gpu + phone
+    if ngl == 0:
+        split_arg = []
+    elif gpu == 0:
+        split_arg = ["--tensor-split", "1,0"]
+    elif phone == 0:
+        split_arg = ["--tensor-split", "0,1"]
+    else:
+        phone_frac = round(phone / ngl, 3)
+        gpu_frac = round(1.0 - phone_frac, 3)
+        split_arg = ["--tensor-split", str(phone_frac) + "," + str(gpu_frac)]
+    return phone, gpu, cpu, ngl, split_arg
+
+
+def _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers):
+    """Layer assignments matching the ACTUAL executed split (gpu/cpu/phone
+    counts), for run.json + telemetry + dashboard. Layer indices are
+    sequential bookkeeping; llama.cpp assigns offloaded layers to
+    devices by proportion, so counts are the truth, indices approximate."""
     assignments = plan.get("assignments", [])
-    if phone_layers <= 0 or total_layers <= 0:
-        return assignments
-    # Per-layer RAM from the planner's own estimate (weights share of the
-    # total; the KV/context part is small and shared, so this is a fair
-    # display estimate, not a measurement).
     total_ram = sum(float(a.get("est_ram_gb", 0)) for a in assignments)
     per_layer = total_ram / total_layers if total_layers else 0.0
-    # Keep the planner's device_ids / compute where they exist.
     phone_id = "phone"
-    laptop_compute = "gpu"
     for a in assignments:
         if a.get("device") == "phone" and a.get("device_id"):
             phone_id = a.get("device_id")
-        if a.get("device") == "laptop" and a.get("compute"):
-            laptop_compute = a.get("compute")
-    laptop_layers = total_layers - phone_layers
-    return [
-        {"device": "phone", "device_id": phone_id,
-         "layer_start": 0, "layer_end": phone_layers - 1,
-         "layer_count": phone_layers,
-         "est_ram_gb": round(phone_layers * per_layer, 3),
-         "compute": "cpu"},
-        {"device": "laptop", "device_id": "laptop",
-         "layer_start": phone_layers, "layer_end": total_layers - 1,
-         "layer_count": laptop_layers,
-         "est_ram_gb": round(laptop_layers * per_layer, 3),
-         "compute": laptop_compute},
-    ]
+    out = []
+    start = 0
+    for device, device_id, compute, n in (
+        ("laptop", "laptop", "gpu", gpu_layers),
+        ("laptop", "laptop", "cpu", cpu_layers),
+        ("phone", phone_id, "phone", phone_layers),
+    ):
+        if n <= 0:
+            continue
+        out.append({"device": device, "device_id": device_id,
+                    "layer_start": start, "layer_end": start + n - 1,
+                    "layer_count": n,
+                    "est_ram_gb": round(n * per_layer, 3),
+                    "compute": compute})
+        start += n
+    return out
+
+
 
 
 def _healthy(port):
@@ -286,12 +328,12 @@ def _save_run_json(run_dir, record):
     (run_dir / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
 
 
-def _spawn_watchdog(config, run_dir):
-    state = pm.load_state()
-    if state:
-        old_pid = state.get("watchdog_pid")
-        if old_pid:
-            pm.stop_named_process(old_pid, ["python.exe", "pythonw.exe"])
+def _spawn_watchdog(config, run_dir, old_pid=None):
+    # Audit C3: the caller captures the old watchdog PID before any state
+    # save; reading it here used to find nothing (save_state had just
+    # wiped it), so watchdogs multiplied every run.
+    if old_pid:
+        pm.stop_named_process(old_pid, ["python.exe", "pythonw.exe"])
     log_path = run_dir / "watchdog.log"
     log_file = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -329,14 +371,19 @@ def _phone_setup_worker(config, out):
 def do_up(args):
     """Start the stack and prove the first token. Returns a dict for the
     backend / API (the CLI wrapper cmd_up prints the same lines and
-    returns the exit code). Prints progress as it goes — the exact lines
-    the old cmd_up printed, in the same order — so the CLI output is
-    unchanged. Raises TFError on failure, exactly as before.
+    returns the exit code). Raises TFError on failure.
+
+    Audit C2 (2026-12-14): everything after the phone thread starts is
+    wrapped so ANY failure joins the thread, kills a spawned
+    llama-server, and clears the starting-state — a failed start can
+    no longer wedge the next one.
     """
     config = _config()
+    override = _validate_tensor_split(getattr(args, "tensor_split", None))
     model = resolve_model(args.model)
     model_name = model.name
     mock = adb.MOCK
+    cpu_only = bool(getattr(args, "cpu_only", False))
     # Idempotent fast path: a healthy stack for the same model is already up.
     state = pm.load_state()
     if state and state.get("status") == "up" and state.get("model") == model_name:
@@ -345,24 +392,31 @@ def do_up(args):
             print("already up: http://127.0.0.1:" + str(server_port) + " (" + model_name + ", since " + str(state.get("started", "?")) + ")")
             return {"status": "already_up", "model": model_name, "server_port": server_port,
                     "started": state.get("started"), "url": "http://127.0.0.1:" + str(server_port)}
-    # Step 1: fit gate.
+    old_watchdog_pid = (state or {}).get("watchdog_pid")
+    # Step 1: fit gate (cpu_only reaches the planner now — audit I1).
     run_dir = pm.new_run_dir()
     print("run log: " + str(run_dir))
     t0 = time.time()
     def _t():
         return str(round(time.time() - t0, 1)) + "s"
-    plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"]))
+    try:
+        plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"],
+                                    cpu_only=cpu_only))
+    except TFError:
+        raise
+    except (ValueError, FileNotFoundError) as e:
+        # Audit I8: same conversion do_fit already had (P0-6) — corrupt
+        # GGUF / bad config must be a clean TFError, not a traceback/500.
+        m = re.search(r"TF-[A-Z]+-\d+", str(e))
+        code = m.group(0) if m else "TF-API-000"
+        raise TFError(code, str(e), "Check the model file and context, then retry.")
     print("fit: " + plan["fit"] + " - " + plan["reason"] + " [" + _t() + "]")
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
 
-    # P1-7: fast mock (TETHERFLOW_MOCK=2). Return a canned ready dict
-    # right after the fit gate, without starting any server. The fit
-    # gate is fast (GGUF + phone caches), so the API test suite runs
-    # in seconds. Gated strictly on == "2"; "1" still does the real
-    # laptop-only start. No state file is written and no server runs,
-    # so this is test-only — never use it for a real demo.
+    # P1-7: fast mock (TETHERFLOW_MOCK=2). Canned ready dict after the
+    # fit gate; test-only, never a real demo.
     if os.environ.get("TETHERFLOW_MOCK") == "2":
         return {"status": "ready", "model": model_name, "fit": plan["fit"],
                 "total_layers": plan["total_layers"],
@@ -376,231 +430,189 @@ def do_up(args):
                 "run_dir": "mock",
                 "url": "http://127.0.0.1:" + str(config["ports"]["llama_server"])}
 
-    # P2-2: start the phone setup (Steps 5-6: push binaries + rpc-server)
-    # in a background thread now, so its ~6s overlaps the fit-params /
-    # temp / ports steps below. The main thread joins it where Step 6
-    # used to be. Mock mode never reaches here (P1-7 returns above).
+    # Phone setup in a background thread (P2-2), overlapping the checks
+    # below. cpu-only is a true no-phone fallback now (audit I1): no
+    # thread, no device/temp checks, no forward, no --rpc.
+    use_phone = not mock and not cpu_only
     _phone_out = {}
     _phone_thread = None
-    if not mock:
+    if use_phone:
         _phone_thread = threading.Thread(target=_phone_setup_worker, args=(config, _phone_out), daemon=True)
         _phone_thread.start()
 
-    # Step 1.5: cross-check the planner with llama-fit-params (M4.25).
-    # Warn-only: the planner stays authoritative. Skipped in mock mode.
-    # Speed (2026-12-09): cached per model file. If the model is unchanged
-    # since the last successful cross-check, skip the subprocess (it reloads
-    # the model metadata every time for the same answer).
-    if not mock:
-        _fit_cache = REPO_ROOT / ".tetherflow-fitcache.json"
-        _fit_cached = False
-        # P1-5: the cross-check result depends on ctx and GPU layers, not
-        # just the model file. A config change (or a different free-RAM
-        # split) must re-run the check, so both are part of the cache key.
-        _ctx = config["planner"]["context_length"]
-        _ngl = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", []) if a.get("compute") == "gpu")
-        try:
-            _st = model.stat()
-            _c = json.loads(_fit_cache.read_text(encoding="utf-8"))
-            _fit_cached = (_c.get("model") == str(model)
-                           and _c.get("size") == _st.st_size
-                           and _c.get("mtime") == _st.st_mtime
-                           and _c.get("ctx") == _ctx
-                           and _c.get("ngl") == _ngl)
-        except Exception:
-            _fit_cached = False
-        if _fit_cached:
-            print("fit-params cross-check: skipped (model unchanged) [" + _t() + "]")
-        else:
-            try:
-                import re, subprocess
-                fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
-                gpu_layers = _ngl
-                fit_out = subprocess.run([str(fit_exe), "-m", str(model), "-c", str(_ctx), "-ngl", str(gpu_layers), "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--fit", "off", "--fit-print", "on"], capture_output=True, text=True, timeout=120).stdout
-                fit_rows = {}
-                for fit_line in fit_out.splitlines():
-                    fit_m = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", fit_line.strip())
-                    if fit_m:
-                        fit_rows[fit_m.group(1)] = [int(x) for x in fit_m.groups()[1:]]
-                if fit_rows:
-                    tool_ctx = sum(v[1] for v in fit_rows.values())
-                    plan_ctx = float(plan.get("context_gb", 0)) * 1024
-                    tool_gpu = fit_rows.get("CUDA0", [0, 0, 0])[0]
-                    plan_gpu = sum(float(a.get("est_ram_gb", 0)) * 1024 for a in plan.get("assignments", []) if a.get("compute") == "gpu")
-                    warns = []
-                    if plan_ctx > 0 and abs(tool_ctx - plan_ctx) / plan_ctx > 0.5:
-                        warns.append("KV " + str(round(plan_ctx)) + " vs " + str(tool_ctx) + " MiB")
-                    if plan_gpu > 0 and abs(tool_gpu - plan_gpu) / plan_gpu > 0.25:
-                        warns.append("GPU " + str(round(plan_gpu)) + " vs " + str(tool_gpu) + " MiB")
-                    if warns:
-                        print("warn: fit-params disagrees with the planner (" + "; ".join(warns) + ") - planner wins, continuing.")
-                    else:
-                        print("fit-params cross-check: OK (KV " + str(tool_ctx) + " vs " + str(round(plan_ctx)) + " MiB; GPU " + str(tool_gpu) + " vs " + str(round(plan_gpu)) + " MiB) [" + _t() + "]")
-                    try:
-                        _st2 = model.stat()
-                        _fit_cache.write_text(json.dumps({"model": str(model), "size": _st2.st_size, "mtime": _st2.st_mtime, "ctx": _ctx, "ngl": _ngl}), encoding="utf-8")
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-    # Step 2: phone present (skipped in mock mode, where the phone is fake).
-    if not mock and not adb.device_present(config):
-        raise TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",
-                      "Run: .\\platform-tools\\adb.exe devices")
-    # Step 3: phone temp guard.
-    temp = None
-    if not mock:
-        temp = adb.phone_temp_c(config)
-        print("phone temp: " + str(temp) + "C [" + _t() + "]")
-        if temp > config["phone"]["temp_max_c"]:
-            raise TFError("TF-ORCH-004", "Phone too hot: " + str(temp) + "C (max " + str(config["phone"]["temp_max_c"]) + "C).",
-                          "let the phone cool down, then retry.")
-        if temp > config["phone"]["temp_warn_c"]:
-            print("warn: phone is warm (" + str(temp) + "C), watch the temperature.")
-    else:
-        print("mock mode: phone is fake, laptop-only run.")
-    # Step 4: ports free.
-    server_port = config["ports"]["llama_server"]
-    rpc_port = config["ports"]["rpc_server"]
-    # Port 50052 may already be held by OUR adb forward from a crashed
-    # stack; that is fine (step 7 reuses it). Only a foreign listener blocks.
-    rpc_forward_ours = AdbForward(config, rpc_port).is_live()
-    for port in (server_port, rpc_port):
-        if port == rpc_port and rpc_forward_ours:
-            continue
-        if pm.port_in_use(port):
-            if state and state.get("status") == "up":
-                fix = "A stack may already be starting. Wait a few seconds and run: python tetherflow.py status. If it is stuck, run: python tetherflow.py down --force, then retry."
-            else:
-                fix = "Run: python tetherflow.py down --force, then retry."
-            raise TFError("TF-ORCH-005", "Port " + str(port) + " is already in use.", fix)
-    # Steps 5-6 (phone binaries + rpc-server) ran in the background thread
-    # (P2-2). Join it here: the rpc-server must be up before the forward.
-    rpc_pid = None
-    if not mock:
-        _phone_thread.join()
-        if "error" in _phone_out:
-            raise _phone_out["error"]
-        rpc_pid = _phone_out.get("rpc_pid")
-        print("rpc-server on the phone (PID " + str(rpc_pid) + ") [" + _t() + "].")
-    # Step 7: adb forward + liveness check (a reused server must answer).
-    if not mock:
-        fwd = AdbForward(config, rpc_port)
-        print("adb forward: " + fwd.ensure() + " [" + _t() + "]")
-        if not _rpc_port_answers(rpc_port):
-            print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
-            adb.shell(config, "kill " + rpc_pid)
-            rpc_pid = adb.start_rpc_server(config)
-            print("rpc-server restarted on the phone (PID " + rpc_pid + ").")
-            if not _rpc_port_answers(rpc_port):
-                raise TFError("TF-ORCH-008", "rpc-server does not answer on :" + str(rpc_port) + " after a restart.",
-                              "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
-    # Step 8: llama-server.
-    total_layers = plan["total_layers"]
-    phone_layers = 0
-    if mock or args.cpu_only:
-        ngl = 0 if args.cpu_only else total_layers
-        split_arg = []
-    else:
-        phone_layers = phone_layers_for(plan, total_layers, model, config)
-        ngl = total_layers
-        phone_frac = round(phone_layers / total_layers, 3)
-        gpu_frac = round(1.0 - phone_frac, 3)
-        # llama.cpp tensor-split order is [RPC/phone, CUDA/laptop]: the first
-        # fraction goes to the phone. Calibrated 2026-12-02: 0.333,0.667 put
-        # 568 MB on the phone; 0.667,0.333 put 1145 MB there.
-        split_arg = ["--tensor-split", str(phone_frac) + "," + str(gpu_frac)]
-        if getattr(args, "tensor_split", None):
-            parts = args.tensor_split.split(",")
-            if len(parts) != 2:
-                raise TFError("TF-ORCH-014", "--tensor-split needs two fractions (phone,laptop), e.g. 0.667,0.333.",
-                              "Run: python tetherflow.py up --model 3B --tensor-split 0.667,0.333")
-            try:
-                vals = [float(x) for x in parts]
-            except ValueError:
-                raise TFError("TF-ORCH-014", "--tensor-split fractions must be numbers, e.g. 0.667,0.333.",
-                              "Run: python tetherflow.py up --model 3B --tensor-split 0.667,0.333")
-            if abs(sum(vals) - 1.0) > 0.01 or any(v < 0 or v > 1 for v in vals):
-                raise TFError("TF-ORCH-014", "--tensor-split fractions must be 0-1 and sum to 1.",
-                              "Run: python tetherflow.py up --model 3B --tensor-split 0.667,0.333")
-            split_arg = ["--tensor-split", args.tensor_split]
-            phone_layers = int(round(vals[0] * total_layers))
-            print("note: using --tensor-split override " + args.tensor_split)
-    exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
-    if not exe.exists():
-        raise TFError("TF-ORCH-002", "llama-server not found: " + str(exe) + ".",
-                      "check the llama.cpp build (Module 3) is in llama.cpp/.")
-    server_args = ["--host", "127.0.0.1", "--port", str(server_port),
-                   "-m", str(model), "-ngl", str(ngl),
-                   "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
-                   "-c", str(config["planner"]["context_length"])]
-    if not mock:
-        server_args += ["--rpc", "127.0.0.1:" + str(rpc_port)]
-    server_args += split_arg
-    if args.cpu_only:
-        print("cpu-only: GPU skipped; the phone gets no layers in this build (no split).")
-    if not mock and not args.cpu_only:
-        print("starting llama-server: -ngl " + str(ngl) + " (all offloadable; split governs), " + str(phone_layers) + " layers to the phone. split " + str(split_arg) + " [" + _t() + "]")
-    else:
-        print("starting llama-server: -ngl " + str(ngl) + " (laptop only) [" + _t() + "].")
-    log_path = run_dir / "llama-server.log"
-    llama_pid = pm.start_llama_server(exe, server_args, log_path)
+    llama_pid = None
+    joined = False
+    saved_starting = False
     try:
+        # Step 2: phone present. Step 3: temp guard.
+        temp = None
+        if use_phone:
+            if not adb.device_present(config):
+                raise TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",
+                              "Run: .\\platform-tools\\adb.exe devices")
+            temp = adb.phone_temp_c(config)
+            print("phone temp: " + str(temp) + "C [" + _t() + "]")
+            if temp > config["phone"]["temp_max_c"]:
+                raise TFError("TF-ORCH-004", "Phone too hot: " + str(temp) + "C (max " + str(config["phone"]["temp_max_c"]) + "C).",
+                              "let the phone cool down, then retry.")
+            if temp > config["phone"]["temp_warn_c"]:
+                print("warn: phone is warm (" + str(temp) + "C), watch the temperature.")
+        elif mock:
+            print("mock mode: phone is fake, laptop-only run.")
+        else:
+            print("cpu-only: no phone, no GPU. Laptop CPU only.")
+        # Step 4: ports free. Port 50052 may already be held by OUR adb
+        # forward from a crashed stack; that is fine (step 7 reuses it).
+        server_port = config["ports"]["llama_server"]
+        rpc_port = config["ports"]["rpc_server"]
+        rpc_forward_ours = use_phone and AdbForward(config, rpc_port).is_live()
+        for port in (server_port, rpc_port):
+            if port == rpc_port and (rpc_forward_ours or not use_phone):
+                continue
+            if pm.port_in_use(port):
+                if state and state.get("status") == "up":
+                    fix = "A stack may already be starting. Wait a few seconds and run: python tetherflow.py status. If it is stuck, run: python tetherflow.py down --force, then retry."
+                else:
+                    fix = "Run: python tetherflow.py down --force, then retry."
+                raise TFError("TF-ORCH-005", "Port " + str(port) + " is already in use.", fix)
+        # Steps 5-6 ran in the background thread. Join before the forward.
+        rpc_pid = None
+        if use_phone:
+            _phone_thread.join()
+            joined = True
+            if "error" in _phone_out:
+                raise _phone_out["error"]
+            rpc_pid = _phone_out.get("rpc_pid")
+            print("rpc-server on the phone (PID " + str(rpc_pid) + ") [" + _t() + "].")
+            # Step 7: adb forward + liveness (a reused server must answer).
+            fwd = AdbForward(config, rpc_port)
+            print("adb forward: " + fwd.ensure() + " [" + _t() + "]")
+            if not _rpc_port_answers(rpc_port):
+                print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
+                if rpc_pid:
+                    adb.shell(config, "kill " + str(rpc_pid))
+                rpc_pid = adb.start_rpc_server(config)
+                print("rpc-server restarted on the phone (PID " + str(rpc_pid) + ").")
+                if not _rpc_port_answers(rpc_port):
+                    raise TFError("TF-ORCH-008", "rpc-server does not answer on :" + str(rpc_port) + " after a restart.",
+                                  "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
+        # Step 8: llama-server with the executed split derived from the plan.
+        total_layers = plan["total_layers"]
+        phone_layers = gpu_layers = cpu_layers = 0
+        if cpu_only:
+            ngl = 0
+            cpu_layers = total_layers
+            split_arg = []
+        elif mock:
+            ngl = total_layers
+            gpu_layers = total_layers
+            split_arg = []
+        else:
+            phone_layers, gpu_layers, cpu_layers, ngl, split_arg = execution_split(
+                plan, total_layers, model, config)
+            if override:
+                split_arg = ["--tensor-split", str(override[0]) + "," + str(override[1])]
+                phone_layers = int(round(override[0] * ngl))
+                gpu_layers = ngl - phone_layers
+                print("note: using --tensor-split override " + split_arg[1])
+        exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
+        if not exe.exists():
+            raise TFError("TF-ORCH-002", "llama-server not found: " + str(exe) + ".",
+                          "check the llama.cpp build (Module 3) is in llama.cpp/.")
+        server_args = ["--host", "127.0.0.1", "--port", str(server_port),
+                       "-m", str(model), "-ngl", str(ngl),
+                       "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+                       "-c", str(config["planner"]["context_length"])]
+        if use_phone:
+            server_args += ["--rpc", "127.0.0.1:" + str(rpc_port)]
+        server_args += split_arg
+        if use_phone:
+            print("starting llama-server: -ngl " + str(ngl) + " offloaded (GPU " + str(gpu_layers) +
+                  " + phone " + str(phone_layers) + "), CPU " + str(cpu_layers) +
+                  " layers. split " + str(split_arg) + " [" + _t() + "]")
+        else:
+            print("starting llama-server: -ngl " + str(ngl) + " (laptop only) [" + _t() + "].")
+        log_path = run_dir / "llama-server.log"
+        llama_pid = pm.start_llama_server(exe, server_args, log_path)
+        # Record the starting stack immediately: if anything below fails,
+        # `down` can still find and kill this server (audit C2).
+        pm.save_state({
+            "status": "starting",
+            "model": model_name,
+            "run_dir": str(run_dir),
+            "llama_pid": llama_pid,
+            "rpc_pid": rpc_pid,
+            "server_port": server_port,
+            "watchdog_pid": old_watchdog_pid,
+            "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        saved_starting = True
         size_gb = model.stat().st_size / 1024 ** 3
         timeout = max(60, int(size_gb * 15))
         wait_health(server_port, timeout, config=config, rpc_port=rpc_port, llama_pid=llama_pid)
-    except TFError:
-        pm.stop_pid_tree(llama_pid)
+        print("llama-server healthy on :" + str(server_port) + " [" + _t() + "]")
+        tokens = first_token(server_port)
+        print("first tokens: " + tokens + " [" + _t() + "]")
+        # Self-proof: the phone holds model weights.
+        proof_kb = 0
+        if use_phone:
+            proof_kb = adb.phone_rpc_rss_kb(config)
+            if proof_kb > 0:
+                print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights. [" + _t() + "]")
+            else:
+                print("warn: phone rpc-server holds no weights yet (VmRSS 0) - check the phone log.")
+        assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
+        _save_run_json(run_dir, {
+            "model": model_name,
+            "fit": plan["fit"],
+            "total_layers": total_layers,
+            "assignments": assignments,
+            "ngl": ngl,
+            "tensor_split": split_arg,
+            "first_tokens": tokens,
+            "phone_vm_rss_kb": proof_kb,
+            "phone_temp_c": temp,
+            "server_port": server_port,
+            "rpc_port": rpc_port,
+            "rpc_pid": rpc_pid,
+            "llama_pid": llama_pid,
+            "run_dir": str(run_dir),
+        })
+        # Spawn the watchdog BEFORE the final state save and record its
+        # PID in that save (audit C3: saving first wiped the old PID and
+        # watchdogs multiplied every run).
+        watchdog_pid = _spawn_watchdog(config, run_dir, old_watchdog_pid)
+        pm.save_state({
+            "status": "up",
+            "model": model_name,
+            "run_dir": str(run_dir),
+            "llama_pid": llama_pid,
+            "rpc_pid": rpc_pid,
+            "server_port": server_port,
+            "watchdog_pid": watchdog_pid,
+            "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir) + " (total " + _t() + ")")
+        return {"status": "ready", "model": model_name, "fit": plan["fit"],
+                "total_layers": total_layers,
+                "assignments": assignments,
+                "phone_layers": phone_layers, "gpu_layers": gpu_layers,
+                "cpu_layers": cpu_layers,
+                "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
+                "phone_vm_rss_kb": proof_kb, "phone_temp_c": temp,
+                "server_port": server_port, "rpc_port": rpc_port,
+                "rpc_pid": rpc_pid, "llama_pid": llama_pid,
+                "run_dir": str(run_dir), "url": "http://127.0.0.1:" + str(server_port)}
+    except BaseException:
+        # Failure-proofing (audit C2): never leave the phone thread
+        # running, a spawned server orphaned, or a starting-state behind.
+        if _phone_thread is not None and not joined:
+            _phone_thread.join(timeout=30)
+        if llama_pid:
+            pm.stop_pid_tree(llama_pid)
+        if saved_starting:
+            pm.clear_state()
         raise
-    print("llama-server healthy on :" + str(server_port) + " [" + _t() + "]")
-    tokens = first_token(server_port)
-    print("first tokens: " + tokens + " [" + _t() + "]")
-    # Self-proof: the phone holds model weights (replaces the old log-line warning).
-    proof_kb = 0
-    if not mock:
-        proof_kb = adb.phone_rpc_rss_kb(config)
-        if proof_kb > 0:
-            print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights. [" + _t() + "]")
-        else:
-            print("warn: phone rpc-server holds no weights yet (VmRSS 0) - check the phone log.")
-    _save_run_json(run_dir, {
-        "model": model_name,
-        "fit": plan["fit"],
-        "total_layers": plan["total_layers"],
-        # P1-1b: record the ACTUAL split (phone_layers forced onto the
-        # phone), not just the planner's. Otherwise run.json says the phone
-        # holds 0 layers for a 3B and telemetry shows laptop_only.
-        "assignments": _actual_assignments(plan, phone_layers, plan["total_layers"]),
-        "ngl": ngl,
-        "tensor_split": split_arg,
-        "first_tokens": tokens,
-        "phone_vm_rss_kb": proof_kb,
-        "phone_temp_c": temp,
-        "server_port": server_port,
-        "rpc_port": rpc_port,
-        "rpc_pid": rpc_pid,
-        "llama_pid": llama_pid,
-        "run_dir": str(run_dir),
-    })
-    pm.save_state({
-        "status": "up",
-        "model": model_name,
-        "run_dir": str(run_dir),
-        "llama_pid": llama_pid,
-        "rpc_pid": rpc_pid,
-        "server_port": server_port,
-        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-    })
-    _spawn_watchdog(config, run_dir)
-    print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir) + " (total " + _t() + ")")
-    return {"status": "ready", "model": model_name, "fit": plan["fit"],
-            "total_layers": plan["total_layers"],
-            "assignments": _actual_assignments(plan, phone_layers, plan["total_layers"]),
-            "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
-            "phone_vm_rss_kb": proof_kb, "phone_temp_c": temp,
-            "server_port": server_port, "rpc_port": rpc_port,
-            "rpc_pid": rpc_pid, "llama_pid": llama_pid,
-            "run_dir": str(run_dir), "url": "http://127.0.0.1:" + str(server_port)}
 
 
 def cmd_up(args):
@@ -615,6 +627,10 @@ def do_down(args):
     """Stop the stack. Returns a dict for the backend / API; the CLI
     wrapper cmd_down returns the exit code. Prints as before, raises
     TFError as before.
+
+    Audit I6: an adb failure no longer strands cleanup, and the state
+    file (with the PIDs a retry needs) is cleared only after the ports
+    verify free.
     """
     config = _config()
     state = pm.load_state()
@@ -630,14 +646,19 @@ def do_down(args):
             print("stopped llama-server (PID " + str(state["llama_pid"]) + ").")
         else:
             print("llama-server already stopped (PID " + str(state["llama_pid"]) + ").")
-    if adb.device_present(config):
-        pid = adb.pidof(config, "rpc-server")
-        if pid:
-            adb.shell(config, "kill " + pid)
-            print("stopped rpc-server on the phone (PID " + pid + ").")
-    fwd = AdbForward(config, rpc_port)
-    print("adb forward: " + fwd.remove())
-    pm.clear_state()
+    try:
+        if adb.device_present(config):
+            pid = adb.pidof(config, "rpc-server")
+            if pid:
+                adb.shell(config, "kill " + pid)
+                print("stopped rpc-server on the phone (PID " + pid + ").")
+    except TFError as e:
+        print("warn: could not reach the phone to stop rpc-server (" + e.message + "). Continuing cleanup.")
+    try:
+        fwd = AdbForward(config, rpc_port)
+        print("adb forward: " + fwd.remove())
+    except TFError as e:
+        print("warn: could not remove adb forward (" + e.message + "). Continuing cleanup.")
     for _ in range(10):
         if not pm.port_in_use(server_port) and not pm.port_in_use(rpc_port):
             break
@@ -648,6 +669,9 @@ def do_down(args):
     if pm.port_in_use(rpc_port):
         raise TFError("TF-ORCH-005", "Port " + str(rpc_port) + " still in use after down.",
                       "run .\\platform-tools\\adb.exe forward --remove-all, then retry.")
+    if state and state.get("watchdog_pid"):
+        pm.stop_named_process(state["watchdog_pid"], ["python.exe", "pythonw.exe"])
+    pm.clear_state()
     print("down: clean. Ports " + str(rpc_port) + " + " + str(server_port) + " free.")
     return {"status": "down", "server_port": server_port, "rpc_port": rpc_port}
 
@@ -783,7 +807,7 @@ def do_doctor(args):
     check("ports", not busy, "8080 + 50052 free" if not busy else "a port is busy")
     exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
     try:
-        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=15)
+        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
         text = (out.stdout + out.stderr).strip()
         check("llama-server", "12887" in text, text[:80] if text else "(no output)")
     except Exception as e:

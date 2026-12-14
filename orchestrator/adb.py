@@ -74,7 +74,7 @@ def run_adb(config, args, timeout=15):
     exe = get_adb_path(config)
     try:
         out = subprocess.run(
-            [str(exe)] + args, capture_output=True, text=True, timeout=timeout
+            [str(exe)] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
         )
     except FileNotFoundError:
         raise TFError("TF-ADB-002", "adb not found at " + str(exe) + ".",

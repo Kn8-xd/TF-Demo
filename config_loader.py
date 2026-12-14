@@ -1,4 +1,4 @@
-﻿import tomllib
+import tomllib
 from pathlib import Path
 import platform
 
