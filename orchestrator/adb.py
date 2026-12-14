@@ -153,11 +153,10 @@ def phone_free_gb(config):
 
 def phone_rpc_rss_kb(config):
     """Resident memory of the phone rpc-server (0 when it is not running).
-    This is the self-proof: a running server holding weights shows > 0."""
-    pid = rpc_server_running(config)
-    if not pid:
-        return 0
-    out = shell(config, "grep VmRSS /proc/" + pid + "/status")
+    This is the self-proof: a running server holding weights shows > 0.
+    One combined shell call (pidof + VmRSS), not two adb spawns."""
+    out = shell(config, "pid=$(pidof rpc-server); "
+                        "[ -n \"$pid\" ] && grep VmRSS /proc/$pid/status || echo none")
     for line in out.splitlines():
         if "VmRSS" in line:
             try:
@@ -168,7 +167,18 @@ def phone_rpc_rss_kb(config):
 
 
 def rpc_server_log(config):
-    return shell(config, "cat /data/local/tmp/rpc-server.log")
+    # Tail only: the log grows unbounded and status polls this (audit S8).
+    return shell(config, "tail -n 5 /data/local/tmp/rpc-server.log 2>/dev/null || echo")
+
+
+def rpc_status(config):
+    """(pid or '', last log line or '') in ONE adb call, for do_status."""
+    out = shell(config, "pidof rpc-server || echo; "
+                        "tail -n 1 /data/local/tmp/rpc-server.log 2>/dev/null || echo")
+    lines = out.splitlines()
+    pid = lines[0].strip() if lines else ""
+    last = lines[1].strip() if len(lines) > 1 else ""
+    return pid, last
 
 
 def forward_list(config):
@@ -194,12 +204,14 @@ def start_rpc_server(config):
     The phone-side script sets LD_LIBRARY_PATH; without it the linker
     cannot find libggml.so."""
     shell(config, "nohup /data/local/tmp/start-rpc.sh >/data/local/tmp/rpc-server.log 2>&1 &")
-    # P1-3: poll every 0.5s instead of 1s (10 x 0.5s keeps the same 5s
-    # total timeout). Notices a started rpc-server sooner (~0.5s per up).
-    for _ in range(10):
-        time.sleep(0.5)
+    # Immediate first check, then 0.1s -> 0.5s backoff (audit speed:
+    # the old sleep-first poll wasted ~0.4s on every up).
+    delay = 0.1
+    for _ in range(20):
         pid = rpc_server_running(config)
         if pid:
             return pid
+        time.sleep(delay)
+        delay = min(0.5, delay * 1.5)
     raise TFError("TF-ORCH-008", "rpc-server did not start on the phone.",
                   "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")

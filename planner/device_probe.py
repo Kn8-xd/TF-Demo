@@ -20,8 +20,11 @@ _CACHE_FILE = ".tetherflow-phonecache.json"
 def _gb(b):
     return round(b / 1024**3, 2)
 
+def _anchored_config():
+    return load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
+
 def probe_laptop(config=None):
-    cfg = config or load_config()
+    cfg = config or _anchored_config()
     head = float(cfg["devices"]["laptop_headroom_gb"])
     min_free = float(cfg["devices"].get("min_laptop_free_gb", 2.0))
     mem = psutil.virtual_memory()
@@ -34,14 +37,14 @@ def probe_laptop(config=None):
     return DeviceStatus(
         device_id="laptop", type="laptop", model=platform.uname().node or "laptop", os=f"{platform.system()} {platform.release()}",
         total_ram_gb=total, free_ram_gb=free, usable_ram_gb=usable,
-        cpu=platform.processor() or "unknown", cpu_cores=psutil.cpu_count(logical=True) or 1,
+        cpu=platform.processor() or "unknown", cpu_cores=psutil.cpu_count(logical=False) or psutil.cpu_count(logical=True) or 1,
         temperature_c=None, battery_pct=None, charging=None,
-        connection="connected", transport="adb", last_seen_unix=int(time.time()),
+        connection="connected", transport="none", last_seen_unix=int(time.time()),
         warnings=warnings,
     )
 
 def _adb_shell(adb, *args):
-    r = subprocess.run([str(adb), "shell", *args], capture_output=True, text=True, timeout=15)
+    r = subprocess.run([str(adb), "shell", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "adb shell failed")
     return r.stdout
@@ -124,15 +127,50 @@ def _probe_memavail(adb):
     _, avail_kb = _parse_meminfo_lines(out.splitlines())
     return avail_kb
 
+
+def _phone_status(serial, entry, avail_kb, head, min_free):
+    total_kb = int(entry["total_kb"])
+    total = round(total_kb / 1024**2, 2)
+    free = round(avail_kb / 1024**2, 2)
+    usable = round(max(0.0, free - head), 2)
+    warnings = []
+    if free < min_free:
+        warnings.append(f"Phone free RAM low ({free}GB < min {min_free}GB) - close phone apps before running")
+    android_ver = entry.get("android_ver", "")
+    os_name = f"Android {android_ver}".strip() if android_ver else "Android"
+    return DeviceStatus(
+        device_id=serial, type="phone", model=entry["model"], os=os_name,
+        total_ram_gb=total, free_ram_gb=free, usable_ram_gb=usable,
+        cpu=entry.get("cpu", "unknown"), cpu_cores=int(entry.get("cores", 1) or 1),
+        temperature_c=None, battery_pct=None, charging=None,
+        connection="connected", transport="adb", last_seen_unix=int(time.time()),
+        warnings=warnings,
+    )
+
 def probe_phone(config=None):
-    cfg = config or load_config()
+    cfg = config or _anchored_config()
     adb = get_adb_path(cfg)
     head = float(cfg["devices"]["phone_headroom_gb"])
     min_free = float(cfg["devices"].get("min_phone_free_gb", 3.0))
+    # Fast path (audit speed): one cached serial -> probe it directly,
+    # skipping the `adb devices` spawn. Any failure falls through to
+    # the full discovery below (which produces the proper error).
+    cache0 = _load_phone_cache()
+    if isinstance(cache0, dict) and len(cache0) == 1:
+        serial0 = next(iter(cache0))
+        entry0 = cache0.get(serial0)
+        if isinstance(entry0, dict) and entry0.get("model") and entry0.get("total_kb"):
+            try:
+                avail_kb = _probe_memavail(adb)
+                return _phone_status(serial0, entry0, avail_kb, head, min_free)
+            except Exception:
+                pass
     try:
-        r = subprocess.run([str(adb), "devices"], capture_output=True, text=True, timeout=15)
+        r = subprocess.run([str(adb), "devices"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     except FileNotFoundError:
         raise RuntimeError("TF-ADB-001: adb not found. Check platform-tools/adb.exe exists. Re-extract platform-tools.")
+    if "\tunauthorized" in r.stdout:
+        raise RuntimeError("TF-ADB-001: Phone is unauthorized. Unlock it and tap Allow on the USB debugging prompt, then retry.")
     lines = [l for l in r.stdout.splitlines() if "\tdevice" in l]
     if not lines:
         raise RuntimeError("TF-ADB-001: No device found. Check cable, USB Debugging ON, tap Allow on phone. Run: .\\platform-tools\\adb.exe devices")

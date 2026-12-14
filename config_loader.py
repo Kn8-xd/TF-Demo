@@ -35,10 +35,14 @@ def load_config(path="tetherflow.toml"):
     return data
 
 def get_adb_path(config):
-    system = platform.system()
-    if system == "Windows":
-        return Path(config["transport"]["adb_path"])
-    return Path("platform-tools/adb")
+    """Repo-anchored adb path (audit I2: this used to return the raw
+    relative path while orchestrator/adb.py anchored it — same config,
+    different behavior depending on the caller's CWD)."""
+    raw = Path(config["transport"]["adb_path"])
+    if raw.is_absolute() or raw.exists():
+        return raw
+    alt = Path(__file__).resolve().parent / raw
+    return alt if alt.exists() else raw
 
 def get_gpu_auto_detect(config):
     return config.get("planner", {}).get("gpu_auto_detect", True)

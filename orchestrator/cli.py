@@ -113,8 +113,16 @@ def _push_phone_binaries(config):
     if not binary.exists():
         raise TFError("TF-ORCH-010", "phone binary not found locally: " + str(binary) + ".",
                       "check [paths] android_bin_dir in tetherflow.toml (Module 3 build).")
-    need_binary = not adb.phone_file_exists(config, remote)
-    need_libs = _phone_so_count(config) != len(libs)
+    # One combined shell call (exists + .so count), not two adb spawns.
+    _probe = adb.shell(config, "test -f " + remote + " && echo yes || echo no; "
+                               "ls /data/local/tmp/*.so 2>/dev/null | wc -l")
+    _lines = _probe.splitlines()
+    need_binary = not (_lines and _lines[0].strip() == "yes")
+    try:
+        _so_count = int(_lines[1].strip()) if len(_lines) > 1 else 0
+    except ValueError:
+        _so_count = 0
+    need_libs = _so_count != len(libs)
     if need_binary:
         print("pushing rpc-server to the phone...")
         adb.run_adb(config, ["push", str(binary), remote])
@@ -522,7 +530,8 @@ def do_up(args):
         server_args = ["--host", "127.0.0.1", "--port", str(server_port),
                        "-m", str(model), "-ngl", str(ngl),
                        "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
-                       "-c", str(config["planner"]["context_length"])]
+                       "-c", str(config["planner"]["context_length"]),
+                       "--parallel", "1", "--metrics"]
         if use_phone:
             server_args += ["--rpc", "127.0.0.1:" + str(rpc_port)]
         server_args += split_arg
@@ -715,17 +724,16 @@ def do_status(args):
     print("health: " + ("ok" if health_ok else "NOT OK"))
     rpc_pid = None
     phone_log_last = None
-    if adb.device_present(config):
-        rpc_pid = adb.rpc_server_running(config)
-        print("phone rpc-server: " + ("PID " + rpc_pid if rpc_pid else "not running"))
-        try:
-            log = adb.rpc_server_log(config)
-            lines = [l for l in log.splitlines() if l.strip()]
-            if lines:
-                phone_log_last = lines[-1]
-                print("phone log (last line): " + lines[-1])
-        except TFError:
-            pass
+    try:
+        if adb.device_present(config):
+            rpc_pid, phone_log_last = adb.rpc_status(config)
+            rpc_pid = rpc_pid or None
+            phone_log_last = phone_log_last or None
+            print("phone rpc-server: " + ("PID " + rpc_pid if rpc_pid else "not running"))
+            if phone_log_last:
+                print("phone log (last line): " + phone_log_last)
+    except TFError:
+        pass
     return {"status": "up", "model": state.get("model"), "started": state.get("started"),
             "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
             "port_listening": port_listening, "health_ok": health_ok,
@@ -770,73 +778,199 @@ def cmd_fit(args):
     return 0
 
 
+def _llama_version(exe):
+    """llama-server --version text, cached by exe mtime+size (the CUDA
+    init behind --version cost 1-3s of every doctor run)."""
+    cache_file = REPO_ROOT / ".tetherflow-versioncache.json"
+    try:
+        st = exe.stat()
+        key = {"exe": str(exe), "mtime": st.st_mtime, "size": st.st_size}
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        if all(cached.get(k) == v for k, v in key.items()):
+            return cached.get("text", "")
+    except Exception:
+        key = None
+    out = subprocess.run([str(exe), "--version"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=15)
+    text = (out.stdout + out.stderr).strip()
+    if key:
+        try:
+            cache_file.write_text(json.dumps({**key, "text": text}), encoding="utf-8")
+        except Exception:
+            pass
+    return text
+
+
+def _fit_params_check(config, model_path, plan):
+    """The planner cross-check that used to block `up` (warn-only, up to
+    5-15s on cache miss). Doctor is its home now: same cache file, same
+    comparison, WARN on disagreement, planner still wins."""
+    ctx = config["planner"]["context_length"]
+    ngl = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", [])
+              if a.get("compute") == "gpu")
+    cache_file = REPO_ROOT / ".tetherflow-fitcache.json"
+    try:
+        st = model_path.stat()
+        c = json.loads(cache_file.read_text(encoding="utf-8"))
+        if (c.get("model") == str(model_path) and c.get("size") == st.st_size
+                and c.get("mtime") == st.st_mtime and c.get("ctx") == ctx
+                and c.get("ngl") == ngl):
+            return True, "skipped (model unchanged since last OK)", False
+    except Exception:
+        pass
+    fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
+    if not fit_exe.exists():
+        return True, "llama-fit-params not in llama.cpp/ (optional)", True
+    out = subprocess.run(
+        [str(fit_exe), "-m", str(model_path), "-c", str(ctx), "-ngl", str(ngl),
+         "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+         "--fit", "off", "--fit-print", "on"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=60).stdout
+    rows = {}
+    for line in out.splitlines():
+        m = re.match(r"^(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", line.strip())
+        if m:
+            rows[m.group(1)] = [int(x) for x in m.groups()[1:]]
+    if not rows:
+        return True, "no parseable fit-params output", True
+    tool_ctx = sum(v[1] for v in rows.values())
+    plan_ctx = float(plan.get("context_gb", 0)) * 1024
+    tool_gpu = rows.get("CUDA0", [0, 0, 0])[0]
+    plan_gpu = sum(float(a.get("est_ram_gb", 0)) * 1024
+                   for a in plan.get("assignments", []) if a.get("compute") == "gpu")
+    warns = []
+    if plan_ctx > 0 and abs(tool_ctx - plan_ctx) / plan_ctx > 0.5:
+        warns.append("KV " + str(round(plan_ctx)) + " vs " + str(tool_ctx) + " MiB")
+    if plan_gpu > 0 and abs(tool_gpu - plan_gpu) / plan_gpu > 0.25:
+        warns.append("GPU " + str(round(plan_gpu)) + " vs " + str(tool_gpu) + " MiB")
+    if warns:
+        return True, "disagrees with planner (" + "; ".join(warns) + ") - planner wins", True
+    try:
+        st = model_path.stat()
+        cache_file.write_text(json.dumps(
+            {"model": str(model_path), "size": st.st_size, "mtime": st.st_mtime,
+             "ctx": ctx, "ngl": ngl}), encoding="utf-8")
+    except Exception:
+        pass
+    return True, "OK (KV " + str(tool_ctx) + " MiB; GPU " + str(tool_gpu) + " MiB)", False
+
+
 def do_doctor(args):
     """Check the whole setup. Returns a dict for the backend / API; the CLI
     wrapper cmd_doctor returns the exit code (1 if any check FAILs, else 0).
-    Prints as before."""
+    Checks run in parallel (audit speed: sequential doctor was ~5.5s,
+    mostly subprocess waits that overlap perfectly) and are state-aware
+    (ports busy because the stack is UP is a PASS, not a FAIL)."""
+    from concurrent.futures import ThreadPoolExecutor
     config = _config()
-    results = []
-
-    def check(name, ok, detail, warn=False):
-        results.append((name, "WARN" if warn else ("PASS" if ok else "FAIL"), detail))
-
-    check("python", sys.version_info >= (3, 10), sys.version.split()[0])
-    try:
-        load_config(str(CONFIG_PATH))
-        check("config", True, "tetherflow.toml loads")
-    except Exception as e:
-        check("config", False, str(e))
-    try:
-        out = adb.run_adb(config, ["version"])
-        check("adb", True, out.splitlines()[0] if out else "adb replies")
-    except TFError as e:
-        check("adb", False, e.message)
-    try:
-        devs = adb.devices(config)
-        check("phone", bool(devs), ", ".join(devs) if devs else "no device")
-    except TFError as e:
-        check("phone", False, e.message)
-    try:
-        temp = adb.phone_temp_c(config)
-        check("phone temp", temp <= config["phone"]["temp_max_c"], str(temp) + "C")
-    except TFError as e:
-        check("phone temp", False, e.message)
     server_port = config["ports"]["llama_server"]
     rpc_port = config["ports"]["rpc_server"]
-    busy = pm.port_in_use(server_port) or pm.port_in_use(rpc_port)
-    check("ports", not busy, "8080 + 50052 free" if not busy else "a port is busy")
-    exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
-    try:
-        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
-        text = (out.stdout + out.stderr).strip()
-        check("llama-server", "12887" in text, text[:80] if text else "(no output)")
-    except Exception as e:
-        check("llama-server", False, str(e))
-    try:
-        remote = config["phone"]["remote_path"]
-        if adb.phone_file_exists(config, remote):
-            check("phone binary", True, "present at " + remote)
-        else:
-            _local, binary, _libs = _local_android_binaries(config)
-            check("phone binary", False, "not on the phone (up will push it)", warn=binary.exists())
-    except TFError as e:
-        check("phone binary", False, e.message)
-    try:
-        m = first_model()
-        plan = _plan_dict(fit_model(str(m), ctx=config["planner"]["context_length"]))
-        check("model", True, m.name + " (" + plan["fit"] + ")")
-    except TFError as e:
-        check("model", False, e.message)
-    try:
-        logs_dir = pm.RUN_ROOT
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        probe = logs_dir / ".doctor-write-test"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        check("logs", True, "writable: " + str(logs_dir))
-    except Exception as e:
-        check("logs", False, str(e))
+    state = pm.load_state()
+    stack_up = bool(state and state.get("status") == "up")
+    model_arg = getattr(args, "model", None) if args else None
 
+    def c_python():
+        return sys.version_info >= (3, 11), sys.version.split()[0] + " (needs 3.11+ for tomllib)", False
+
+    def c_config():
+        try:
+            load_config(str(CONFIG_PATH))
+            return True, "tetherflow.toml loads", False
+        except Exception as e:
+            return False, str(e), False
+
+    def c_adb():
+        try:
+            out = adb.run_adb(config, ["version"])
+            return True, out.splitlines()[0] if out else "adb replies", False
+        except TFError as e:
+            return False, e.message, False
+
+    def c_phone():
+        try:
+            devs = adb.devices(config)
+            return bool(devs), ", ".join(devs) if devs else "no device", False
+        except TFError as e:
+            return False, e.message, False
+
+    def c_temp():
+        try:
+            temp = adb.phone_temp_c(config)
+            return temp <= config["phone"]["temp_max_c"], str(temp) + "C", False
+        except TFError as e:
+            return False, e.message, False
+
+    def c_ports():
+        busy = pm.port_in_use(server_port) or pm.port_in_use(rpc_port)
+        if busy and stack_up:
+            return True, str(server_port) + " + " + str(rpc_port) + " busy (stack is up)", False
+        return not busy, (str(server_port) + " + " + str(rpc_port) + " free"
+                          if not busy else "a port is busy (stack not up)"), False
+
+    def c_llama():
+        exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
+        try:
+            text = _llama_version(exe)
+            return "12887" in text, text[:80] if text else "(no output)", False
+        except Exception as e:
+            return False, str(e), False
+
+    def c_phone_binary():
+        try:
+            remote = config["phone"]["remote_path"]
+            if adb.phone_file_exists(config, remote):
+                return True, "present at " + remote, False
+            _local, binary, _libs = _local_android_binaries(config)
+            return False, "not on the phone (up will push it)", binary.exists()
+        except TFError as e:
+            return False, e.message, False
+
+    _model_cache = {}
+
+    def _model_and_plan():
+        if "value" not in _model_cache:
+            m = resolve_model(model_arg) if model_arg else first_model()
+            plan = _plan_dict(fit_model(str(m), ctx=config["planner"]["context_length"]))
+            _model_cache["value"] = (m, plan)
+        return _model_cache["value"]
+
+    def c_model():
+        try:
+            m, plan = _model_and_plan()
+            return True, m.name + " (" + plan["fit"] + ")", False
+        except TFError as e:
+            return False, e.message, False
+        except Exception as e:
+            return False, str(e), False
+
+    def c_fit_params():
+        try:
+            m, plan = _model_and_plan()
+            return _fit_params_check(config, m, plan)
+        except Exception as e:
+            return True, "skipped: " + str(e), True
+
+    def c_logs():
+        try:
+            logs_dir = pm.RUN_ROOT
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            probe = logs_dir / ".doctor-write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return True, "writable: " + str(logs_dir), False
+        except Exception as e:
+            return False, str(e), False
+
+    checks = [("python", c_python), ("config", c_config), ("adb", c_adb),
+              ("phone", c_phone), ("phone temp", c_temp), ("ports", c_ports),
+              ("llama-server", c_llama), ("phone binary", c_phone_binary),
+              ("model", c_model), ("fit-params", c_fit_params), ("logs", c_logs)]
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        outcomes = list(pool.map(lambda item: item[1](), checks))
+    results = []
+    for (name, _fn), (ok, detail, warn) in zip(checks, outcomes):
+        results.append((name, "WARN" if warn else ("PASS" if ok else "FAIL"), detail))
     for name, status, detail in results:
         print(status + "  " + name + ": " + detail)
     fails = sum(1 for _n, s, _d in results if s == "FAIL")
@@ -880,6 +1014,7 @@ def main(argv=None):
     p_fit.set_defaults(func=cmd_fit)
 
     p_doctor = sub.add_parser("doctor", help="Check the whole setup.")
+    p_doctor.add_argument("--model", default=None, help="Model to fit-check (default: first .gguf in models/).")
     p_doctor.set_defaults(func=cmd_doctor)
 
     p_bench = sub.add_parser("bench", help="Benchmark (Module 7).")

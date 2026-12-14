@@ -23,9 +23,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from backend._util import call_quiet, is_mock
+from backend._util import is_mock
 from backend import telemetry
-from orchestrator.cli import do_status
 from orchestrator.errors import TFError
 
 CHAT_URL = "http://127.0.0.1:8080/v1/chat/completions"
@@ -39,15 +38,26 @@ def _messages(message, messages):
 
 
 def _stack_model():
-    """Model name of the running stack, or raise TF-API-001."""
-    try:
-        st = call_quiet(do_status, None)
-    except Exception:
-        st = {"status": "down"}
-    if st.get("status") != "up":
+    """Model name of the running stack, or raise TF-API-001. Fast path
+    (audit speed): state file + one /health ping, instead of do_status
+    with its adb calls in front of every message's first token."""
+    from orchestrator import process_manager as pm
+    state = pm.load_state()
+    if not state or state.get("status") != "up":
         raise TFError("TF-API-001", "stack is down. Press Start first.",
                       "POST /api/start, wait for ready, then chat.")
-    return st.get("model") or "3B"
+    port = state.get("server_port", 8080)
+    try:
+        with urllib.request.urlopen(
+                "http://127.0.0.1:" + str(port) + "/health", timeout=2) as r:
+            ok = r.status == 200 and json.loads(
+                r.read().decode("utf-8")).get("status") == "ok"
+    except Exception:
+        ok = False
+    if not ok:
+        raise TFError("TF-API-001", "stack is not answering /health. Press Stop, then Start.",
+                      "POST /api/stop, then /api/start, wait for ready, then chat.")
+    return state.get("model") or "3B"
 
 
 def _server_error(e):

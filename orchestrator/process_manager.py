@@ -105,9 +105,16 @@ def _process_image_name(pid):
 
 
 def pid_alive(pid):
-    """True when the PID exists right now (any process, not just ours)."""
+    """True when the PID exists right now (any process, not just ours).
+    psutil fast path (audit speed): the old tasklist subprocess cost
+    50-200ms on every status/down call."""
     if not pid:
         return False
+    try:
+        import psutil
+        return psutil.pid_exists(int(pid))
+    except Exception:
+        pass
     if sys.platform.startswith("win"):
         return _process_image_name(pid) is not None
     try:

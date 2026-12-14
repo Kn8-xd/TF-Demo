@@ -39,6 +39,30 @@ CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
 VERSION = "0.2.0"
 
 ensure_proxy()
+
+
+def _prewarm_gguf_cache():
+    """Warm the GGUF-info cache for every model in models/ at backend
+    start (audit S10: a cold parse is 11.6s inside the first fit/up;
+    warming here moves it off the demo path entirely)."""
+    import threading
+
+    def _warm():
+        try:
+            from planner.gguf_reader import read_gguf_info
+            models_dir = REPO_ROOT / _config()["paths"]["models_dir"]
+            for f in sorted(models_dir.glob("*.gguf")) if models_dir.is_dir() else []:
+                try:
+                    read_gguf_info(str(f))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True).start()
+
+
+_prewarm_gguf_cache()
 app = FastAPI(title="TetherFlow", version=VERSION,
               docs_url=None, redoc_url=None, openapi_url=None)
 # Bind is 127.0.0.1 by launch command; this stops Host-header tricks

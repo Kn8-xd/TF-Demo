@@ -29,7 +29,7 @@ def fit_model(model_path, ctx=None, cpu_only=False):
     cfg = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
     ctx = int(ctx or cfg["planner"].get("context_length", 2048))
     info = read_gguf_info(model_path)
-    if os.environ.get("TETHERFLOW_MOCK") == "1":
+    if os.environ.get("TETHERFLOW_MOCK") in ("1", "2"):  # hermetic fast mock
         laptop, phone, gpu = _mock_devices()
     else:
         laptop = probe_laptop(cfg)
