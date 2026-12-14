@@ -35,10 +35,10 @@ def get_adb_path(config):
 def _mock(args):
     joined = " ".join(args)
     if joined.startswith("devices"):
-        return "List of devices attached\nRZ8N92ZKWHV\tdevice\n"
+        return "List of devices attached\nMOCKPHONE01\tdevice\n"
     if joined.startswith("forward --list"):
         return "".join(
-            "RZ8N92ZKWHV tcp:" + port + " tcp:50052\n"
+            "MOCKPHONE01 tcp:" + port + " tcp:50052\n"
             for port in sorted(_MOCK_FORWARDS)
         )
     if joined.startswith("forward --remove"):
@@ -54,7 +54,7 @@ def _mock(args):
     if "pidof rpc-server" in joined:
         return "12345"
     if "test -f" in joined:
-        return "yes"
+        return "yes\n21\nb12887" if ".tf-build" in joined else "yes"
     if "dumpsys battery" in joined:
         return "  temperature: 282\n"
     if "grep MemAvailable /proc/meminfo" in joined:
@@ -66,12 +66,22 @@ def _mock(args):
     return ""
 
 
+def _serial(config):
+    """Pinned phone serial (config [phone] serial, env override), or "".
+    Survives a second phone/emulator appearing mid-demo (Batch F)."""
+    return (os.environ.get("TETHERFLOW_SERIAL")
+            or str(config.get("phone", {}).get("serial", "") or "")).strip()
+
+
 def run_adb(config, args, timeout=15):
     """Run one adb command. Returns stdout (stripped). Any failure is a
     TFError with a plain-English fix, never a raw traceback."""
     if MOCK:
         return _mock(args)
     exe = get_adb_path(config)
+    serial = _serial(config)
+    if serial and args and args[0] not in ("devices", "version"):
+        args = ["-s", serial] + list(args)
     try:
         out = subprocess.run(
             [str(exe)] + args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout

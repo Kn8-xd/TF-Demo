@@ -8,7 +8,7 @@ to compare pooled speed against later. Phone stays out of this test.
 - Close Opera completely; use Zen with 1 tab, or use Muse on your phone app.
   Lesson from Module 0: Opera ate ~6GB (3.1GB free), Zen ~1.1GB (11.1GB free).
   Record browser + free RAM together.
-- Work from `C:\Users\kn8xd\Desktop\tetherflow`, venv activated
+- Work from `C:\Users\<user>\Desktop\tetherflow`, venv activated
   (`(.venv)` showing in the prompt).
 - Model goes in `models/` — already git-ignored, so it won't bloat the repo.
 

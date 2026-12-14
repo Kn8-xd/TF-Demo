@@ -325,12 +325,6 @@ def get_metrics():
     return value
 
 
-def pause_telemetry():
-    """Pause fetching (Module 7 benchmark: poll only at start/end).
-    get_metrics() keeps returning the last cached value while paused."""
-    _cache["paused"] = True
-
-
 def resume_telemetry():
     """Resume fetching. The next get_metrics() call refreshes."""
     _cache["paused"] = False

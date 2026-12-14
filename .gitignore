@@ -1,4 +1,4 @@
-﻿.venv/
+.venv/
 models/
 platform-tools/
 node_modules/
@@ -16,3 +16,10 @@ logs/
 .tetherflow-fitcache.json
 .tetherflow-ggufcache.json
 .tetherflow-phonecache.json
+.env
+*.zip
+fix_*.py
+check_*.py
+Thumbs.db
+.DS_Store
+.tetherflow-versioncache.json

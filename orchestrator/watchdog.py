@@ -72,6 +72,16 @@ def main():
         else:
             fails += 1
             if fails >= 3:
+                # Surface it where status/dashboard can see it (Batch F):
+                # a log line nobody reads is not an alert.
+                try:
+                    alert = Path(__file__).resolve().parents[1] / ".tetherflow-watchdog.json"
+                    alert.write_text(json.dumps({
+                        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "message": "Stack unhealthy after 3 checks (llama-server or phone rpc-server). Run down, then up.",
+                    }), encoding="utf-8")
+                except Exception:
+                    pass
                 print("TF-ORCH-WARN: stack unhealthy after 3 checks "
                       "(server on :" + str(server_port) + " or phone rpc-server). "
                       "Run: python tetherflow.py down, then up again.", flush=True)

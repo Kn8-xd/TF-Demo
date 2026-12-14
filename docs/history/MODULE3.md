@@ -3,7 +3,7 @@
 Date: 2026-12-02. Status: `--help` PASS, 10-min screen-off soak **PASS**. Module 3 locked.
 
 ## What is on the phone
-- Device: Samsung Galaxy M51 (SM-M515F), Snapdragon 730G (arm64-v8a), Android 12, serial RZ8N92ZKWHV.
+- Device: Samsung Galaxy M51 (SM-M515F), Snapdragon 730G (arm64-v8a), Android 12, serial MOCKPHONE01.
 - Binary: `ggml-rpc-server` from llama.cpp **b12887** Android arm64 tarball
   (`https://github.com/ggml-org/llama.cpp/releases/download/b12887/llama-b12887-bin-android-arm64.tar.gz`,
   83,414,824 bytes, downloaded via BITS, extracted to `llama-android\llama-b12887\`).

@@ -26,8 +26,6 @@ BASE = textwrap.dedent("""\
     [paths]
     models_dir = "models"
     android_bin_dir = "android/bin"
-    results_dir = "bench/results"
-    log_file = "tetherflow.log"
     [transport]
     adb_path = "platform-tools/adb.exe"
     """)

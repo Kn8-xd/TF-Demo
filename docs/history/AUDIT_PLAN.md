@@ -1,7 +1,7 @@
 # TetherFlow — Loophole / Failure Audit & Modular Build Plan
 **Planning only — no code. Beast-mode audit, 2026-11-30.**
 **Project:** TetherFlow (was PocketPool) — solo HackWithAditya build
-**Hardware baseline (measured Module 0, DONE):** HP Victus 16GB (15.6GB total), i5-13420H, RTX 4050 6GB VRAM, ~60GB free storage, Python 3.14.2, Node v24.13.0, npm 11.6.2, git 2.53.0, ADB 1.0.41. Phone: Samsung M51 SM-M515F, Android 12, Snapdragon 730G, 8GB RAM, serial RZ8N92ZKWHV, MemAvailable 4.47GB, 97GB free on /data. Laptop Available 8.9GB with Zen browser (was 3.1GB with Opera open — Opera ate ~6GB). Pooled usable **~13.37GB**. Repo: `C:\Users\kn8xd\Desktop\tetherflow`, venv active, `git init` done.
+**Hardware baseline (measured Module 0, DONE):** HP Victus 16GB (15.6GB total), i5-13420H, RTX 4050 6GB VRAM, ~60GB free storage, Python 3.14.2, Node v24.13.0, npm 11.6.2, git 2.53.0, ADB 1.0.41. Phone: Samsung M51 SM-M515F, Android 12, Snapdragon 730G, 8GB RAM, serial MOCKPHONE01, MemAvailable 4.47GB, 97GB free on /data. Laptop Available 8.9GB with Zen browser (was 3.1GB with Opera open — Opera ate ~6GB). Pooled usable **~13.37GB**. Repo: `C:\Users\<user>\Desktop\tetherflow`, venv active, `git init` done.
 **Target demo:** 24B Q4 (~14GB) on Victus+M51, 7B Q4 on friend's 8GB laptop for portability. **Architecture:** llama.cpp RPC, layer split over ADB forward USB, Python orchestrator + planner, FastAPI + WebSocket, React dashboard, benchmark suite. No root, no app install on phone, fully offline after setup.
 
 ## Global Rules — Save in Context, Never Forget
@@ -79,7 +79,7 @@
 | 3.8 | Keep-alive fails — Android Doze / battery optimization kills rpc-server when screen off | Android power management | Screen-off soak test: does rpc-server survive 10 min screen-off? | Wake lock, charging, uncased, exempt from battery optimization, keep screen on during demo; monitor via heartbeat | rpc-server survives 10-min screen-off test |
 | 3.9 | Heat / throttling — 730G throttles at 45-50°C, sustained load drops speed, phone in case worse | Old chip + sustained CPU | Log temp every minute during soak | Uncased, ventilated, charging (helps, but also heats — monitor), reduce phone share if temp >45°C, stop if >50°C | 30-min soak: temp logged, no crash, speed drop <30% |
 | 3.10 | No root limits — can't set CPU governor, can't read some thermal zones, can't disable throttling | Android restrictions | Accept as constraint | Monitor via `/sys/class/thermal/` where readable + `dumpsys battery`; don't promise governor control | Temperature telemetry works without root |
-| 3.11 | Windows path length — NDK build path `C:\Users\kn8xd\Desktop\tetherflow\llama.cpp\...` exceeds 260 chars | Windows MAX_PATH | Build error about path too long | Use short root `C:\tetherflow\` for llama.cpp source, or enable LongPaths in Windows | Build path <200 chars |
+| 3.11 | Windows path length — NDK build path `C:\Users\<user>\Desktop\tetherflow\llama.cpp\...` exceeds 260 chars | Windows MAX_PATH | Build error about path too long | Use short root `C:\tetherflow\` for llama.cpp source, or enable LongPaths in Windows | Build path <200 chars |
 
 **Simpler alternative:** Don't build rpc-server at all in v1 — download the official llama.cpp Android release binary if available for that commit. Building is a demo risk, not a feature.
 **High-leverage simple add:** `adb shell` health check script that prints ABI, Android version, temp, MemAvailable in one go — reuse in every module.

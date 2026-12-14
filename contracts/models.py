@@ -1,5 +1,10 @@
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 from typing import Optional, List, Literal
+
+def _check_schema_version(v):
+    if str(v).split(".")[0] != "1":
+        raise ValueError("unsupported schema_version " + str(v) + " (this build speaks 1.x)")
+    return v
 
 class DeviceStatus(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -27,6 +32,7 @@ class DeviceStatus(BaseModel):
 
     @model_validator(mode="after")
     def check_ram_and_sensors(self):
+        _check_schema_version(self.schema_version)
         if self.usable_ram_gb > self.free_ram_gb:
             raise ValueError("usable_ram_gb cannot exceed free_ram_gb")
         if self.free_ram_gb > self.total_ram_gb:
@@ -43,7 +49,7 @@ class DeviceStatus(BaseModel):
 
 class SplitAssignment(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    device: str
+    device: Literal["laptop", "phone"]
     device_id: str
     layer_start: int
     layer_end: int
@@ -70,6 +76,7 @@ class SplitPlan(BaseModel):
 
     @model_validator(mode="after")
     def check_layers(self):
+        _check_schema_version(self.schema_version)
         if not self.assignments:
             raise ValueError("assignments cannot be empty")
         total = sum(a.layer_count for a in self.assignments)
@@ -116,6 +123,7 @@ class Metrics(BaseModel):
 
     @model_validator(mode="after")
     def check_metrics(self):
+        _check_schema_version(self.schema_version)
         if self.tokens_per_sec < 0:
             raise ValueError("tokens_per_sec cannot be negative")
         if self.total_tokens < 0 or self.elapsed_ms < 0:

@@ -12,7 +12,7 @@ Sources merged here:
 ## Updated baseline â€” Module 0 DONE, numbers improved
 
 - Laptop: HP Victus 16GB (15.6GB total), i5-13420H, RTX 4050 6GB, ~60GB free storage, Python 3.14.2, Node v24.13, git 2.53, ADB 1.0.41
-- Phone: Samsung M51 SM-M515F, Android 12, Snapdragon 730G, 8GB RAM, serial RZ8N92ZKWHV, 97GB free on /data
+- Phone: Samsung M51 SM-M515F, Android 12, Snapdragon 730G, 8GB RAM, serial MOCKPHONE01, 97GB free on /data
 - Measured free RAM, latest 2026-11-30 20:57: laptop **11.1GB available** (was 8.9GB, 5.1GB, 4.5GB, 3.1GB with Opera open â€” Opera ate ~6GB, Zen is ~1.1GB), phone **MemAvailable 4,789,848 kB (~4.57GB)**, pooled total free **~15.67GB**
 - Usable after headroom (laptop 1.5GB, phone 1.0GB): laptop ~9.6GB + phone ~3.57GB = **~13.17GB usable**. That is the planner budget, not 15.67GB.
 - Lesson already learned: RAM is not a fixed number. It was 3.1GB with Opera, 11.1GB with Zen + tabs closed. Always record browser + Available together, and for real model runs use the phone app for Muse chat and close the laptop browser.
@@ -58,7 +58,7 @@ Config: `tetherflow.toml` â€” project, devices (headrooms), planner (ctx 40
 ## Modules 0-8 â€” plan, loopholes, best solution, simpler alternative, exit check
 
 ### Module 0 â€” Ground zero [DONE]
-Done: folder, venv + psutil/fastapi/uvicorn, ADB 1.0.41, M51 connected (RZ8N92ZKWHV, device not unauthorized), RAM measured, git init, SM-M515F Android 12, 97GB free on phone.
+Done: folder, venv + psutil/fastapi/uvicorn, ADB 1.0.41, M51 connected (MOCKPHONE01, device not unauthorized), RAM measured, git init, SM-M515F Android 12, 97GB free on phone.
 Remaining gaps to close in Module 1 start: add `.gitignore` (.venv/, models/, platform-tools/, node_modules/, *.gguf, *.log), `pip freeze > requirements.txt`, save baseline to `docs/baseline.md` + `tetherflow.toml` with latest numbers (11.1 / 4.57 / 15.67, date, Zen open), check Desktop is not OneDrive-synced, pause Windows Update during build days.
 Exit: `adb devices` shows device, RAM numbers filed, `git status` shows only source.
 
@@ -105,7 +105,7 @@ Loopholes: not reproducible, unfair comparison (GPU vs CPU), TTFT vs load time (
 Exit: Gate 2 â€” full flow live, benchmarks reproducible <10% variance, 5/5 drills recover, 30-min soak no crash.
 
 ### Module 8 â€” Portability + demo
-Build: portability audit early (Module 7, not Day 9). Grep for `C:\`, `kn8xd`, `RZ8N92ZKWHV`, `SM-M515F` in code â€” any hit is bug. `tetherflow doctor` on friend's laptop, setup.bat checks Python/ADB, model copy via USB + SHA256 (don't download 14GB on hostel Wi-Fi at demo), `.bat` launchers using `activate.bat` not `.ps1` (execution policy), platform-tools inside repo, binaries in `bin/` git-ignored, repo <50MB, no .gguf tracked.
+Build: portability audit early (Module 7, not Day 9). Grep for `C:\`, `kn8xd`, `MOCKPHONE01`, `SM-M515F` in code â€” any hit is bug. `tetherflow doctor` on friend's laptop, setup.bat checks Python/ADB, model copy via USB + SHA256 (don't download 14GB on hostel Wi-Fi at demo), `.bat` launchers using `activate.bat` not `.ps1` (execution policy), platform-tools inside repo, binaries in `bin/` git-ignored, repo <50MB, no .gguf tracked.
 Demo (3 min): Problem 20s â†’ Failure 30s (laptop-only OOM) â†’ Fix 60s (`tetherflow up`, split shown, both RAM bars partly filled, model answers) â†’ Proof 40s (benchmark chart + third-party client) â†’ Resilience 20s (unplug â†’ clean fallback) â†’ Honest close 10s (limitations slide). Fallback ladder: A 24B live, B 7B live + 24B recorded, C video + charts. Rehearse 3x, record backup video the moment Gate 2 passes (OBS / Game Bar), `DEMO.md` runbook with exact commands + what to say + what to do if each step fails. Run full demo once in airplane mode.
 Exit: portable zip works on friend's laptop with zero hardcoded-path fixes, demo succeeds 3x in a row, backup video exists, slides match measured bench numbers.
 

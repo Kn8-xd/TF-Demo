@@ -26,7 +26,7 @@ def load_config(path="tetherflow.toml"):
             raise ValueError(f"TF-CONFIG-001: [{section}] {key} is missing or empty. Fix: edit tetherflow.toml [{section}].")
         return value
     _need("transport", "adb_path")
-    for key in ("models_dir", "android_bin_dir", "results_dir", "log_file"):
+    for key in ("models_dir", "android_bin_dir"):
         _need("paths", key)
     _need("phone", "rpc_binary_name")
     remote = _need("phone", "remote_path")
@@ -44,13 +44,9 @@ def get_adb_path(config):
     alt = Path(__file__).resolve().parent / raw
     return alt if alt.exists() else raw
 
-def get_gpu_auto_detect(config):
-    return config.get("planner", {}).get("gpu_auto_detect", True)
-
 if __name__ == "__main__":
     cfg = load_config()
-    print("project:", cfg["project"]["name"], cfg["project"]["version"], cfg["project"]["mode"])
+    print("project:", cfg["project"]["name"], cfg["project"]["version"])
     print("ports:", cfg["ports"])
     print("adb:", get_adb_path(cfg), "on", platform.system())
-    print("gpu_auto_detect:", get_gpu_auto_detect(cfg))
     print("PASS: config loads")

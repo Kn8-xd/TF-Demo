@@ -35,8 +35,6 @@ CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
 # sys.stdout (not thread-local). Without this lock, two requests running at
 # once (dashboard polling /api/status while a chat or metrics call runs)
 # can leak prints to the real stdout or leave it pointing at a closed
-# buffer. Every backend _call_quiet wraps its redirect in `with _quiet_lock:`.
-_quiet_lock = threading.Lock()
 
 
 def _config():
@@ -113,11 +111,15 @@ def _push_phone_binaries(config):
     if not binary.exists():
         raise TFError("TF-ORCH-010", "phone binary not found locally: " + str(binary) + ".",
                       "check [paths] android_bin_dir in tetherflow.toml (Module 3 build).")
-    # One combined shell call (exists + .so count), not two adb spawns.
+    # One combined shell call (exists + .so count + build stamp).
+    # The stamp catches a stale rpc-server from an older llama.cpp build:
+    # count-only checks passed it, then the RPC protocol mismatched (F).
     _probe = adb.shell(config, "test -f " + remote + " && echo yes || echo no; "
-                               "ls /data/local/tmp/*.so 2>/dev/null | wc -l")
+                               "ls /data/local/tmp/*.so 2>/dev/null | wc -l; "
+                               "cat /data/local/tmp/.tf-build 2>/dev/null || echo none")
     _lines = _probe.splitlines()
-    need_binary = not (_lines and _lines[0].strip() == "yes")
+    _stamp = _lines[2].strip() if len(_lines) > 2 else "none"
+    need_binary = not (_lines and _lines[0].strip() == "yes") or _stamp != "b12887"
     try:
         _so_count = int(_lines[1].strip()) if len(_lines) > 1 else 0
     except ValueError:
@@ -137,7 +139,8 @@ def _push_phone_binaries(config):
     # Always re-push: the script is ~200 bytes, and push-if-missing left a
     # stale copy on the phone after local edits (audit fix, 2026-12-03).
     adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
-    adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
+    adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh; "
+                      "echo b12887 > /data/local/tmp/.tf-build")
 
 
 def _validate_tensor_split(raw):
@@ -376,6 +379,56 @@ def _phone_setup_worker(config, out):
         out["error"] = e
 
 
+KNOWN_MODEL_SIZES = {
+    "Qwen2.5-3B-Instruct-Q4_K_M.gguf": 1929903264,
+    "Qwen2.5-14B-Instruct-Q4_K_M.gguf": 8988110976,
+}
+
+
+def model_integrity(model_path):
+    """(ok, detail): exact-size check for known models + GGUF magic.
+    A partial download used to fail late, inside llama-server load,
+    with a cryptic error. Now it fails at the fit gate, by name (F)."""
+    try:
+        size = model_path.stat().st_size
+    except OSError as e:
+        return False, "cannot stat model: " + str(e)
+    expected = KNOWN_MODEL_SIZES.get(model_path.name)
+    if expected is not None and size != expected:
+        return False, (model_path.name + " is " + str(size) + " bytes, expected " +
+                       str(expected) + " - partial or wrong download.")
+    try:
+        with open(model_path, "rb") as f:
+            magic = f.read(4)
+        if magic != b"GGUF":
+            return False, model_path.name + " is not a GGUF file (bad magic)."
+    except OSError as e:
+        return False, "cannot read model: " + str(e)
+    return True, "size + GGUF magic OK (" + str(size) + " bytes)"
+
+
+def _wake_lock_on(config):
+    """Keep the phone awake while plugged in during the run; returns the
+    prior setting for restore, or None. Best-effort: never blocks up."""
+    if not config.get("phone", {}).get("wake_lock", True):
+        return None
+    try:
+        prior = adb.shell(config, "settings get global stay_on_while_plugged_in").strip()
+        adb.shell(config, "settings put global stay_on_while_plugged_in 7")
+        return prior if prior and prior != "null" else "0"
+    except TFError:
+        return None
+
+
+def _wake_lock_restore(config, prior):
+    if prior is None:
+        return
+    try:
+        adb.shell(config, "settings put global stay_on_while_plugged_in " + str(prior))
+    except TFError:
+        pass
+
+
 def do_up(args):
     """Start the stack and prove the first token. Returns a dict for the
     backend / API (the CLI wrapper cmd_up prints the same lines and
@@ -419,6 +472,20 @@ def do_up(args):
         code = m.group(0) if m else "TF-API-000"
         raise TFError(code, str(e), "Check the model file and context, then retry.")
     print("fit: " + plan["fit"] + " - " + plan["reason"] + " [" + _t() + "]")
+    ok, detail = model_integrity(model)
+    if not ok:
+        raise TFError("TF-PLAN-004", "Model file problem: " + detail,
+                      "Re-download the exact file; do not rename a partial download.")
+    if getattr(args, "dry_run", False):
+        if cpu_only:
+            print("dry-run: cpu-only, -ngl 0, all " + str(plan["total_layers"]) + " layers on laptop CPU.")
+        else:
+            ph, gp, cp, ng, sp = execution_split(plan, plan["total_layers"], model, config)
+            print("dry-run: phone " + str(ph) + " + GPU " + str(gp) + " + CPU " + str(cp) +
+                  " layers; -ngl " + str(ng) + "; split " + str(sp))
+        print("dry-run: nothing started, phone untouched.")
+        return {"status": "dry_run", "model": model_name, "fit": plan["fit"],
+                "total_layers": plan["total_layers"], "assignments": plan.get("assignments", [])}
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
@@ -449,6 +516,7 @@ def do_up(args):
         _phone_thread.start()
 
     llama_pid = None
+    wake_prior = None
     joined = False
     saved_starting = False
     try:
@@ -465,6 +533,7 @@ def do_up(args):
                               "let the phone cool down, then retry.")
             if temp > config["phone"]["temp_warn_c"]:
                 print("warn: phone is warm (" + str(temp) + "C), watch the temperature.")
+            wake_prior = _wake_lock_on(config)
         elif mock:
             print("mock mode: phone is fake, laptop-only run.")
         else:
@@ -553,6 +622,7 @@ def do_up(args):
             "rpc_pid": rpc_pid,
             "server_port": server_port,
             "watchdog_pid": old_watchdog_pid,
+            "wake_prior": wake_prior,
             "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         })
         saved_starting = True
@@ -599,8 +669,13 @@ def do_up(args):
             "rpc_pid": rpc_pid,
             "server_port": server_port,
             "watchdog_pid": watchdog_pid,
+            "wake_prior": wake_prior,
             "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         })
+        try:
+            (REPO_ROOT / ".tetherflow-watchdog.json").unlink(missing_ok=True)
+        except Exception:
+            pass
         print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir) + " (total " + _t() + ")")
         return {"status": "ready", "model": model_name, "fit": plan["fit"],
                 "total_layers": total_layers,
@@ -619,6 +694,8 @@ def do_up(args):
             _phone_thread.join(timeout=30)
         if llama_pid:
             pm.stop_pid_tree(llama_pid)
+        if wake_prior is not None:
+            _wake_lock_restore(config, wake_prior)
         if saved_starting:
             pm.clear_state()
         raise
@@ -680,6 +757,8 @@ def do_down(args):
                       "run .\\platform-tools\\adb.exe forward --remove-all, then retry.")
     if state and state.get("watchdog_pid"):
         pm.stop_named_process(state["watchdog_pid"], ["python.exe", "pythonw.exe"])
+    if state and state.get("wake_prior") is not None:
+        _wake_lock_restore(config, state["wake_prior"])
     pm.clear_state()
     print("down: clean. Ports " + str(rpc_port) + " + " + str(server_port) + " free.")
     return {"status": "down", "server_port": server_port, "rpc_port": rpc_port}
@@ -722,6 +801,15 @@ def do_status(args):
     print("llama-server PID " + str(llama_pid) + ": " + ("running" if alive else "NOT RUNNING (stale state)"))
     print("port :" + str(server_port) + ": " + ("listening" if port_listening else "free"))
     print("health: " + ("ok" if health_ok else "NOT OK"))
+    watchdog_alert = None
+    try:
+        alert_file = REPO_ROOT / ".tetherflow-watchdog.json"
+        if alert_file.exists():
+            watchdog_alert = json.loads(alert_file.read_text(encoding="utf-8"))
+            print("watchdog: " + str(watchdog_alert.get("message")) +
+                  " (" + str(watchdog_alert.get("at")) + ")")
+    except Exception:
+        watchdog_alert = None
     rpc_pid = None
     phone_log_last = None
     try:
@@ -738,6 +826,7 @@ def do_status(args):
             "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
             "port_listening": port_listening, "health_ok": health_ok,
             "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last,
+            "watchdog_alert": watchdog_alert,
             # P1-1c: telemetry needs run_dir to find run.json. The state file
             # has it, but do_status never passed it through, so telemetry's
             # run_dir was always None and it always fell back to do_fit.
@@ -938,7 +1027,10 @@ def do_doctor(args):
     def c_model():
         try:
             m, plan = _model_and_plan()
-            return True, m.name + " (" + plan["fit"] + ")", False
+            ok, detail = model_integrity(m)
+            if not ok:
+                return False, detail, False
+            return True, m.name + " (" + plan["fit"] + ", integrity OK)", False
         except TFError as e:
             return False, e.message, False
         except Exception as e:
@@ -987,8 +1079,103 @@ def cmd_doctor(args):
     return 1 if result["failed"] else 0
 
 
+BENCH_PROMPTS = [
+    "Explain quantum entanglement like I am twelve years old.",
+    "Write a Python function that returns the nth Fibonacci number, with a one-line explanation.",
+    "Tell me a tiny story, under 100 words, about a lighthouse keeper and a storm.",
+]
+
+
+def _bench_one(server_port, prompt, max_tokens):
+    """One streamed completion: TTFT, total time, tokens, tok/s."""
+    import urllib.request
+    body = json.dumps({
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
+        "stream_options": {"include_usage": True},
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "http://127.0.0.1:" + str(server_port) + "/v1/chat/completions",
+        data=body, headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    first_at = None
+    tokens = 0
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload)
+            except ValueError:
+                continue
+            delta = (ev.get("choices") or [{}])[0].get("delta") or {}
+            if delta.get("content"):
+                if first_at is None:
+                    first_at = time.time()
+            usage = ev.get("usage") or {}
+            if usage.get("completion_tokens"):
+                tokens = int(usage["completion_tokens"])
+    total = time.time() - t0
+    ttft = (first_at - t0) if first_at else total
+    gen = max(0.001, total - ttft)
+    return {"ttft_s": round(ttft, 2), "total_s": round(total, 2),
+            "tokens": tokens,
+            "tok_per_sec": round(tokens / gen, 2) if tokens else 0.0}
+
+
+def do_bench(args):
+    """Benchmark the RUNNING stack (Batch F): fixed prompts, temperature 0,
+    TTFT + tok/s per prompt, phone RSS/temp, JSON evidence file.
+    Run it once split and once --cpu-only for the comparison judges ask for."""
+    config = _config()
+    state = pm.load_state()
+    if not state or state.get("status") != "up":
+        raise TFError("TF-BENCH-001", "stack is not up. Bench measures a running stack.",
+                      "Run: python tetherflow.py up --model 3B, then bench.")
+    server_port = state.get("server_port", config["ports"]["llama_server"])
+    if not _healthy(server_port):
+        raise TFError("TF-BENCH-001", "llama-server is not answering /health.",
+                      "Run: python tetherflow.py down, then up again.")
+    max_tokens = int(getattr(args, "max_tokens", 128) or 128)
+    results = []
+    print("bench: " + str(state.get("model")) + " on :" + str(server_port) +
+          ", " + str(len(BENCH_PROMPTS)) + " prompts x " + str(max_tokens) + " tokens, temp 0")
+    for i, prompt in enumerate(BENCH_PROMPTS, 1):
+        r = _bench_one(server_port, prompt, max_tokens)
+        r["prompt"] = prompt
+        results.append(r)
+        print("  " + str(i) + ". " + str(r["tok_per_sec"]) + " tok/s, TTFT " +
+              str(r["ttft_s"]) + "s, " + str(r["tokens"]) + " tokens in " + str(r["total_s"]) + "s")
+    rates = sorted(r["tok_per_sec"] for r in results)
+    median = rates[len(rates) // 2] if rates else 0.0
+    phone = {}
+    try:
+        if adb.device_present(config):
+            phone = {"rss_mb": round(adb.phone_rpc_rss_kb(config) / 1024, 1),
+                     "temp_c": adb.phone_temp_c(config)}
+    except TFError:
+        phone = {}
+    record = {"model": state.get("model"), "started": state.get("started"),
+              "run_dir": state.get("run_dir"), "max_tokens": max_tokens,
+              "median_tok_per_sec": median, "phone": phone, "results": results,
+              "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    out_dir = REPO_ROOT / "bench" / "results"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / ("bench-" + time.strftime("%Y%m%d-%H%M%S") + ".json")
+    out_file.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    print("bench: median " + str(median) + " tok/s" +
+          (" | phone holds " + str(phone["rss_mb"]) + " MB, " + str(phone["temp_c"]) + "C"
+           if phone else " | no phone in this run"))
+    print("bench: evidence " + str(out_file))
+    return record
+
+
 def cmd_bench(args):
-    print("bench: not built yet (Module 7).")
+    do_bench(args)
     return 0
 
 
@@ -999,6 +1186,7 @@ def main(argv=None):
     p_up = sub.add_parser("up", help="Start the stack and prove the first token.")
     p_up.add_argument("--model", default="3B", help="Model name or .gguf file (default: 3B).")
     p_up.add_argument("--cpu-only", action="store_true", help="Skip the GPU (laptop CPU only; the phone gets no layers in this build).")
+    p_up.add_argument("--dry-run", action="store_true", help="Print the plan + executed split, start nothing.")
     p_up.add_argument("--tensor-split", default=None, help="Override the phone,laptop split fractions, e.g. 0.333,0.667 (calibration). Default: from the planner.")
     p_up.set_defaults(func=cmd_up)
 
@@ -1017,7 +1205,8 @@ def main(argv=None):
     p_doctor.add_argument("--model", default=None, help="Model to fit-check (default: first .gguf in models/).")
     p_doctor.set_defaults(func=cmd_doctor)
 
-    p_bench = sub.add_parser("bench", help="Benchmark (Module 7).")
+    p_bench = sub.add_parser("bench", help="Benchmark the running stack (fixed prompts, JSON evidence).")
+    p_bench.add_argument("--max-tokens", type=int, default=128)
     p_bench.set_defaults(func=cmd_bench)
 
     args = parser.parse_args(argv)

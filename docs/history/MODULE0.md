@@ -13,8 +13,8 @@ Project: TetherFlow (was PocketPool) — laptop + M51 over USB, split LLM by lay
 ## Step 0 — Make the folder (1 min)
 On his Victus, in PowerShell:
 ```
-mkdir C:\Users\kn8xd\Desktop\tetherflow
-cd C:\Users\kn8xd\Desktop\tetherflow
+mkdir C:\Users\<user>\Desktop\tetherflow
+cd C:\Users\<user>\Desktop\tetherflow
 ```
 Ask him to paste back the prompt line to confirm he's inside it.
 
@@ -29,7 +29,7 @@ npm --version
 Expected: Python 3.14.2 (already known), git any recent version, node/npm if installed. If node is missing, install from nodejs.org LTS later — don't block Module 0 on it.
 
 ## Step 2 — Python venv for TetherFlow (2 min)
-Inside `C:\Users\kn8xd\Desktop\tetherflow`:
+Inside `C:\Users\<user>\Desktop\tetherflow`:
 ```
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -46,7 +46,7 @@ Paste back last lines. This is the only pip install in Module 0.
 
 ## Step 3 — ADB / platform-tools (5 min)
 - Download Android platform-tools zip from Google (developer.android.com/tools/adb) — Windows zip.
-- Extract to `C:\Users\kn8xd\Desktop\tetherflow\platform-tools\` — or `C:\platform-tools\` if he prefers, but keep it inside the project folder for portability to friend's laptop.
+- Extract to `C:\Users\<user>\Desktop\tetherflow\platform-tools\` — or `C:\platform-tools\` if he prefers, but keep it inside the project folder for portability to friend's laptop.
 - Test:
 ```
 .\platform-tools\adb.exe version

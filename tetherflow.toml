@@ -1,7 +1,10 @@
+# TetherFlow config. Every key here is read by the code; if a key is
+# not in this file, it does not exist. Mock mode is the TETHERFLOW_MOCK
+# environment variable, not a config key.
+
 [project]
 name = "TetherFlow"
-version = "0.1.0"
-mode = "mock"
+version = "0.2.0"
 
 [devices]
 laptop_headroom_gb = 1.5
@@ -10,43 +13,30 @@ min_phone_free_gb = 3.0
 min_laptop_free_gb = 2.0
 
 [planner]
-algorithm = "memory"
 context_length = 2048
 max_phone_share_pct = 50
 gpu_headroom_gb = 1.0
-gpu_auto_detect = true
 
 [ports]
 llama_server = 8080
 rpc_server = 50052
 backend = 8000
-dashboard = 5173
 
 [paths]
 models_dir = "models"
 android_bin_dir = "android/bin"
-results_dir = "bench/results"
-log_file = "tetherflow.log"
 
 [transport]
-type = "adb"
 adb_path = "platform-tools/adb.exe"
-forward_timeout_sec = 10
-health_interval_sec = 2
 
 [phone]
 rpc_binary_name = "rpc-server"
 remote_path = "/data/local/tmp/rpc-server"
+# Optional: pin one phone by serial when several devices are attached.
+# Empty = first device. TETHERFLOW_SERIAL env overrides this.
+serial = ""
+# Keep the phone screen on while plugged in during a run (stops the
+# rpc-server idle-death). Prior setting is restored on `down`.
 wake_lock = true
 temp_warn_c = 45
 temp_max_c = 50
-
-[benchmark]
-prompts_file = "bench/prompts.json"
-runs = 3
-warmup_tokens = 10
-soak_minutes = 30
-
-[dashboard]
-refresh_ms = 1000
-show_reason = true

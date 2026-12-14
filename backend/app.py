@@ -127,11 +127,6 @@ def _tf_error_response(e):
 MODEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._\- ]{0,63}$"
 
 
-class PlanRequest(BaseModel):
-    model: str = Field(default="3B", pattern=MODEL_PATTERN)
-    ctx: int | None = Field(default=None, ge=256, le=32768)
-
-
 class StartRequest(BaseModel):
     model: str = Field(default="3B", pattern=MODEL_PATTERN)
     cpu_only: bool = False
@@ -269,17 +264,6 @@ def api_fit(model: str = "3B", ctx: int | None = None):
             "fix": "ctx must be 256-32768; model is a name like 3B or a .gguf file."})
     try:
         return _cached(("fit", model, ctx), 10.0, lambda: _fit_plan(model, ctx))
-    except TFError as e:
-        status, body = _tf_error_response(e)
-        return JSONResponse(status_code=status, content=body)
-
-
-@app.post("/api/plan")
-def api_plan(req: PlanRequest):
-    ctx = req.ctx if req.ctx is not None else _default_ctx()
-    try:
-        return _cached(("fit", req.model, ctx), 10.0,
-                       lambda: _fit_plan(req.model, ctx))
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)

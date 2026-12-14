@@ -44,7 +44,10 @@ def probe_laptop(config=None):
     )
 
 def _adb_shell(adb, *args):
-    r = subprocess.run([str(adb), "shell", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+    import os
+    serial = os.environ.get("TETHERFLOW_SERIAL", "").strip()
+    cmd = [str(adb)] + (["-s", serial] if serial else []) + ["shell", *args]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "adb shell failed")
     return r.stdout
@@ -92,12 +95,31 @@ def _parse_meminfo_lines(lines):
                 vals[k.strip()] = parts[0]
     return int(vals.get("MemTotal", 0)), int(vals.get("MemAvailable", 0))
 
+def _parse_battery(lines):
+    """(temp_c, battery_pct, charging) from dumpsys battery lines."""
+    temp = pct = None
+    charging = None
+    for line in lines:
+        s = line.strip()
+        try:
+            if s.startswith("temperature:"):
+                temp = int(s.split(":", 1)[1].strip()) / 10.0
+            elif s.startswith("level:"):
+                pct = int(s.split(":", 1)[1].strip())
+            elif s.startswith("status:"):
+                charging = int(s.split(":", 1)[1].strip()) in (2, 5)
+        except (IndexError, ValueError):
+            pass
+    return temp, pct, charging
+
+
 def _probe_phone_combined(adb):
     """One adb shell call returning every phone field at once."""
     cmd = ("grep -E 'MemTotal|MemAvailable' /proc/meminfo; echo __TF_MODEL__; "
            "getprop ro.product.model; echo __TF_ANDROID__; "
            "getprop ro.build.version.release; echo __TF_CORES__; "
-           "nproc; echo __TF_HW__; getprop ro.hardware")
+           "nproc; echo __TF_HW__; getprop ro.hardware; echo __TF_BATT__; "
+           "dumpsys battery | grep -E 'temperature:|level:|status:'")
     out = _adb_shell(adb, cmd)
     lines = out.splitlines()
     # meminfo lines come before the first marker.
@@ -114,21 +136,30 @@ def _probe_phone_combined(adb):
             cores = 1
     except Exception:
         cores = 1
-    cpu = _first_line(lines, "__TF_HW__", None) or "unknown"
+    cpu = _first_line(lines, "__TF_HW__", "__TF_BATT__") or "unknown"
+    batt_lines = lines[lines.index("__TF_BATT__") + 1:] if "__TF_BATT__" in lines else []
+    temp, pct, charging = _parse_battery(batt_lines)
     return {
         "total_kb": total_kb, "avail_kb": avail_kb,
         "model": model, "android_ver": android_ver,
         "cores": cores, "cpu": cpu,
+        "temperature_c": temp, "battery_pct": pct, "charging": charging,
     }
 
 def _probe_memavail(adb):
-    """Only MemAvailable (kB). Used when the static fields are cached."""
-    out = _adb_shell(adb, "grep", "MemAvailable", "/proc/meminfo")
-    _, avail_kb = _parse_meminfo_lines(out.splitlines())
-    return avail_kb
+    """MemAvailable (kB) + battery, one call. Used on cache hits so the
+    dashboard temp/battery are live, not dashes (Batch F)."""
+    out = _adb_shell(adb, "grep MemAvailable /proc/meminfo; echo __TF_BATT__; "
+                          "dumpsys battery | grep -E 'temperature:|level:|status:'")
+    lines = out.splitlines()
+    mem_end = lines.index("__TF_BATT__") if "__TF_BATT__" in lines else len(lines)
+    _, avail_kb = _parse_meminfo_lines(lines[:mem_end])
+    temp, pct, charging = _parse_battery(lines[mem_end + 1:])
+    return avail_kb, temp, pct, charging
 
 
-def _phone_status(serial, entry, avail_kb, head, min_free):
+def _phone_status(serial, entry, avail_kb, head, min_free,
+                  temperature_c=None, battery_pct=None, charging=None):
     total_kb = int(entry["total_kb"])
     total = round(total_kb / 1024**2, 2)
     free = round(avail_kb / 1024**2, 2)
@@ -142,7 +173,7 @@ def _phone_status(serial, entry, avail_kb, head, min_free):
         device_id=serial, type="phone", model=entry["model"], os=os_name,
         total_ram_gb=total, free_ram_gb=free, usable_ram_gb=usable,
         cpu=entry.get("cpu", "unknown"), cpu_cores=int(entry.get("cores", 1) or 1),
-        temperature_c=None, battery_pct=None, charging=None,
+        temperature_c=temperature_c, battery_pct=battery_pct, charging=charging,
         connection="connected", transport="adb", last_seen_unix=int(time.time()),
         warnings=warnings,
     )
@@ -161,8 +192,9 @@ def probe_phone(config=None):
         entry0 = cache0.get(serial0)
         if isinstance(entry0, dict) and entry0.get("model") and entry0.get("total_kb"):
             try:
-                avail_kb = _probe_memavail(adb)
-                return _phone_status(serial0, entry0, avail_kb, head, min_free)
+                avail_kb, temp, pct, charging = _probe_memavail(adb)
+                return _phone_status(serial0, entry0, avail_kb, head, min_free,
+                                     temp, pct, charging)
             except Exception:
                 pass
     try:
@@ -179,8 +211,9 @@ def probe_phone(config=None):
     # is re-probed (free RAM changes; the rest does not).
     cache = _load_phone_cache()
     entry = cache.get(serial) if isinstance(cache, dict) else None
+    temp = pct = charging = None
     if isinstance(entry, dict) and entry.get("model") and entry.get("total_kb"):
-        avail_kb = _probe_memavail(adb)
+        avail_kb, temp, pct, charging = _probe_memavail(adb)
         total_kb = int(entry["total_kb"])
         model = entry["model"]
         android_ver = entry.get("android_ver", "")
@@ -195,6 +228,7 @@ def probe_phone(config=None):
         android_ver = fields["android_ver"]
         cores = fields["cores"]
         cpu = fields["cpu"]
+        temp, pct, charging = fields["temperature_c"], fields["battery_pct"], fields["charging"]
         try:
             cache[serial] = {
                 "model": model, "android_ver": android_ver,
@@ -214,7 +248,7 @@ def probe_phone(config=None):
         device_id=serial, type="phone", model=model, os=os_name,
         total_ram_gb=total, free_ram_gb=free, usable_ram_gb=usable,
         cpu=cpu, cpu_cores=cores,
-        temperature_c=None, battery_pct=None, charging=None,
+        temperature_c=temp, battery_pct=pct, charging=charging,
         connection="connected", transport="adb", last_seen_unix=int(time.time()),
         warnings=warnings,
     )

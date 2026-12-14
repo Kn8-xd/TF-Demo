@@ -1,4 +1,4 @@
-﻿from contracts.models import DeviceStatus
+from contracts.models import DeviceStatus
 import time
 
 def get_mock_devices():
@@ -12,14 +12,18 @@ def get_mock_devices():
         free_ram_gb=11.1,
         usable_ram_gb=9.6,
         cpu="i5-13420H",
-        cpu_cores=12,
+        cpu_cores=8,
+        gpu_name="NVIDIA GeForce RTX 4050 Laptop GPU",
+        gpu_vram_total_gb=6.0,
+        gpu_vram_free_gb=5.78,
+        gpu_available=True,
         connection="connected",
         transport="mock",
         last_seen_unix=now,
         warnings=[]
     )
     phone = DeviceStatus(
-        device_id="RZ8N92ZKWHV",
+        device_id="MOCKPHONE01",
         type="phone",
         model="SM-M515F",
         os="Android 12",
@@ -56,11 +60,6 @@ def get_mock_devices_chaos():
     phone.warnings = ["Phone hot: 48.5C - throttling likely"]
     return [laptop, phone]
 
-def get_mock_latency_ms():
-    import random
-    random.seed(42)
-    return random.uniform(50, 150)
-
 def get_mock_split_plan():
     from contracts.models import SplitPlan, SplitAssignment
     import time
@@ -74,7 +73,7 @@ def get_mock_split_plan():
         assignments=[
             SplitAssignment(device="laptop", device_id="laptop", layer_start=0, layer_end=9, layer_count=10, est_ram_gb=4.37, compute="gpu"),
             SplitAssignment(device="laptop", device_id="laptop", layer_start=10, layer_end=19, layer_count=10, est_ram_gb=4.38, compute="cpu"),
-            SplitAssignment(device="phone", device_id="RZ8N92ZKWHV", layer_start=20, layer_end=31, layer_count=12, est_ram_gb=5.25, compute="phone"),
+            SplitAssignment(device="phone", device_id="MOCKPHONE01", layer_start=20, layer_end=31, layer_count=12, est_ram_gb=5.25, compute="phone"),
         ],
         context_gb=0.5,
         total_est_gb=14.5,
@@ -93,38 +92,15 @@ def get_mock_metrics():
         model_name="Qwen2.5-24B-Instruct-Q4_K_M.gguf",
         mode="mock",
         tokens_per_sec=4.5,
-        time_to_first_token_ms=5200,
+        time_to_first_token_ms=850,
         total_tokens=42,
         elapsed_ms=9333,
         link_latency_ms=113.9,
         link_type="mock",
         per_device=[
             PerDeviceMetric(device_id="laptop", ram_used_gb=8.75, ram_peak_gb=9.0, temp_c=None, layer_count=20),
-            PerDeviceMetric(device_id="RZ8N92ZKWHV", ram_used_gb=5.25, ram_peak_gb=5.4, temp_c=32.0, layer_count=12),
+            PerDeviceMetric(device_id="MOCKPHONE01", ram_used_gb=5.25, ram_peak_gb=5.4, temp_c=32.0, layer_count=12),
         ],
         status="running",
         error=None,
     )
-
-def mock_unplug():
-    devices = get_mock_devices()
-    laptop, phone = devices
-    phone.connection = "disconnected"
-    phone.transport = "none"
-    phone.warnings = ["Phone unplugged - USB disconnected"]
-    return [laptop, phone]
-
-def mock_kill_phone():
-    devices = get_mock_devices()
-    laptop, phone = devices
-    phone.connection = "disconnected"
-    phone.transport = "none"
-    phone.warnings = ["rpc-server stopped - heartbeat timeout"]
-    return [laptop, phone]
-
-def mock_overheat():
-    devices = get_mock_devices_chaos()
-    laptop, phone = devices
-    phone.temperature_c = 52.0
-    phone.warnings = ["Phone hot: 52.0C - over 50C max, stop phone share"]
-    return [laptop, phone]

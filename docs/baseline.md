@@ -1,4 +1,4 @@
-﻿# TetherFlow Baseline — Module 0
+# TetherFlow Baseline — Module 0
 Date: 2026-11-30
 
 ## Laptop
@@ -7,7 +7,7 @@ Python 3.14.2, git 2.53, Node v24.13, ADB 1.0.41
 
 ## Phone
 Samsung M51 SM-M515F, Android 12, Snapdragon 730G, 8GB RAM
-Serial RZ8N92ZKWHV, 97GB free on /data
+Serial MOCKPHONE01, 97GB free on /data
 
 ## Measured free RAM — latest 2026-11-30 20:57
 Laptop Available: 11.1GB

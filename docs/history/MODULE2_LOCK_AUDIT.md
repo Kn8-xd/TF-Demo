@@ -98,7 +98,7 @@ Fix P1-6 first bullet: wrap the `adb devices` subprocess call in try/except File
 1. Fix P0-1, P0-2, P0-3, P0-4 (code changes above).
 2. Re-run: `python tests\test_module1.py` (4/4), `python tests\test_module2.py` (6/6 + new tests for P0-2 phone=None, P0-3 overflow, ctx 4096).
 3. Unplug phone, run fit_advisor on 3B — must print a plan, no traceback.
-4. `Select-String -Path planner\*.py -Pattern 'C:\\|kn8xd|RZ8N92ZKWHV|SM-M515F|HP Victus|i5-13420H|Snapdragon 730G'` — must be empty.
+4. `Select-String -Path planner\*.py -Pattern 'C:\\|kn8xd|MOCKPHONE01|SM-M515F|HP Victus|i5-13420H|Snapdragon 730G'` — must be empty.
 5. `python -m planner.fit_advisor .\models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --ctx 2048` and `--ctx 4096` — paste both FIT lines, KV must double.
 6. `git status --short` clean after commit, `git log --oneline` shows Module 2 lock commit.
 7. When friend's 14B file arrives: verify filename exact, size ~8.5GB, run gguf_reader (expect qwen2, 48 layers — do not assume), run fit_advisor at current RAM and after closing apps — paste both verdicts.

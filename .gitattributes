@@ -1,1 +1,9 @@
-orchestrator/start-rpc.sh text eol=lf
+# Line endings: code/docs LF everywhere (the phone shell script must
+# never arrive with CRLF), Windows batch files CRLF.
+*.py text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf

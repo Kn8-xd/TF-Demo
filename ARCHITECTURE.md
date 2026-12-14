@@ -1,7 +1,7 @@
 # TetherFlow — Modularity Architecture & Build Rules v1.0
 
 **Project:** TetherFlow (was PocketPool) — solo HackWithAditya build
-**Hardware (measured 2026-11-30, Module 0 done):** HP Victus 16GB / i5-13420H / RTX 4050 6GB, ~60GB free storage. Laptop Available 8.9GB with Zen browser (was 3.1GB with Opera open). M51 SM-M515F Android 12, serial RZ8N92ZKWHV, MemAvailable 4.47GB, 97GB free on /data. Pooled usable ~13.37GB. Target demo: 14B Q4 (~8.5GB), not 7B (runs on Victus alone). 24B Q4 is stretch/backup only. Friend's 8GB laptop = 7B portability test.
+**Hardware (measured 2026-11-30, Module 0 done):** HP Victus 16GB / i5-13420H / RTX 4050 6GB, ~60GB free storage. Laptop Available 8.9GB with Zen browser (was 3.1GB with Opera open). M51 SM-M515F Android 12, serial MOCKPHONE01, MemAvailable 4.47GB, 97GB free on /data. Pooled usable ~13.37GB. Target demo: 14B Q4 (~8.5GB), not 7B (runs on Victus alone). 24B Q4 is stretch/backup only. Friend's 8GB laptop = 7B portability test.
 **Constraints:** No root, no custom ROM, reversible by deleting one binary + turning off USB Debugging. Fully offline after one-time setup (model + llama.cpp + deps download). User cannot debug code alone — every step must prove it works, not just claim it.
 **Status:** Planning ONLY. No code in this doc. This is the law for all future modules.
 
@@ -17,7 +17,7 @@
 6. **Every module is replaceable in <30 min.** See §6. If a swap touches more than 2 files, the boundary was wrong — fix the boundary, not the swap.
 7. **Fail fast, fail clearly, fail locally.** Validate inputs at the boundary. A bad model, missing ADB, or low RAM must produce one clear error with a fix, not a crash 10 steps later.
 8. **Use off-the-shelf before building.** llama.cpp, FastAPI, psutil, matplotlib, ADB — don't reinvent. Our original work is orchestration, planner, resilience and measurement, not an inference engine.
-9. **No hardcoded paths, names, or machine specifics.** No `C:\Users\kn8xd\...`, no `RZ8N92ZKWHV`, no `SM-M515F` in code. Everything is discovered at runtime or read from config. This is what makes the friend's 8GB laptop port work.
+9. **No hardcoded paths, names, or machine specifics.** No `C:\Users\<user>\...`, no `MOCKPHONE01`, no `SM-M515F` in code. Everything is discovered at runtime or read from config. This is what makes the friend's 8GB laptop port work.
 10. **Each module leaves the system in a clean state.** `down` must kill what `up` started. No orphan processes, no locked ports, no half-pushed binaries. A second run must work without a reboot.
 
 **Inconsistency guard:** If two docs disagree, this file wins. If this file and the Claude PDF disagree, this file wins for the solo Victus build (the PDF assumes a 6-person team and a 7B-fails-on-laptop story — both false for us).
@@ -123,7 +123,7 @@ All contracts are JSON, UTF-8, keys in snake_case. Every producer must include `
 | Field | Type | Required | Meaning / Notes |
 |---|---|---|---|
 | schema_version | string | yes | `"1.0"` |
-| device_id | string | yes | `"laptop"` or phone serial, e.g. `"RZ8N92ZKWHV"` — never hardcode, discover via ADB |
+| device_id | string | yes | `"laptop"` or phone serial, e.g. `"MOCKPHONE01"` — never hardcode, discover via ADB |
 | type | string | yes | `"laptop"` or `"phone"` |
 | model | string | yes | `"HP Victus"` / `"SM-M515F"` — from OS, not from config |
 | os | string | yes | `"Windows 11"` / `"Android 12"` |
@@ -339,7 +339,7 @@ Fields: timestamp (IST, ISO), level (DEBUG/INFO/WARN/ERROR), module name in brac
 - Laptop-only vs split must use same model, same prompts, same context — otherwise the chart is meaningless.
 
 **Module 8 (Portability):**
-- Hardcoded path sneaks in via a log, a README example, or a test fixture. Audit with grep for `C:\`, `kn8xd`, `RZ8N92ZKWHV` before the friend-laptop test — any hit is a bug.
+- Hardcoded path sneaks in via a log, a README example, or a test fixture. Audit with grep for `C:\`, `kn8xd`, `MOCKPHONE01` before the friend-laptop test — any hit is a bug.
 - Friend's laptop may have different Python / Node versions. Document minimums, test with `py --version` + `node --version` first, don't assume.
 - Demo day: Wi-Fi off test — run the full demo in airplane mode once before recording, to prove offline claim.
 
@@ -399,7 +399,7 @@ Ranked highest impact per minute first. All are optional after Gate 2 / Day 7 fr
 
 - Before starting any module, read its row in §2 + §3 + its loopholes in §11. If the plan contradicts this doc, stop and fix the plan, not the doc.
 - Before merging any module, check: contracts validate? mock passes? config only via loader? no hardcoded paths? log + error format correct? swap test (can I replace this in <30 min?)?
-- Before the friend-laptop test, grep for `C:\`, `kn8xd`, `RZ8N92ZKWHV`, `SM-M515F` in code (not docs) — any hit is a bug to fix.
+- Before the friend-laptop test, grep for `C:\`, `kn8xd`, `MOCKPHONE01`, `SM-M515F` in code (not docs) — any hit is a bug to fix.
 - Before the demo, run in airplane mode once, run the 30-min soak once, run the unplug drill 5 times.
 - If a simpler alternative appears mid-build, prefer it — update §12 and note why in the module README. Simpler + working beats clever + fragile.
 

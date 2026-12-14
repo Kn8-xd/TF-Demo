@@ -59,7 +59,7 @@ Smoke-test evidence (measured, not estimated):
 9. **No hardcoded paths, serials, model names, or Victus numbers.**
    adb_path OS-aware (Windows platform-tools/adb.exe, else platform-tools/adb),
    model path relative, device IDs discovered at runtime.
-   Grep audit: `C:\`, `kn8xd`, `RZ8N92ZKWHV`, `SM-M515F`, `HP Victus` = 0 hits in planner code.
+   Grep audit: `C:\`, `kn8xd`, `MOCKPHONE01`, `SM-M515F`, `HP Victus` = 0 hits in planner code.
    Mock/test data only.
 
 10. **Contracts must stay in sync.**

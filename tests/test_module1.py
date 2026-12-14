@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from contracts.models import DeviceStatus, SplitPlan, SplitAssignment, Metrics, PerDeviceMetric
@@ -24,7 +24,7 @@ plan = SplitPlan(
     fit="fits_split",
     assignments=[
         SplitAssignment(device="laptop", device_id="laptop", layer_start=0, layer_end=19, layer_count=20, est_ram_gb=8.75),
-        SplitAssignment(device="phone", device_id="RZ8N92ZKWHV", layer_start=20, layer_end=31, layer_count=12, est_ram_gb=5.25),
+        SplitAssignment(device="phone", device_id="MOCKPHONE01", layer_start=20, layer_end=31, layer_count=12, est_ram_gb=5.25),
     ],
     context_gb=0.5,
     total_est_gb=14.5,
@@ -49,7 +49,7 @@ m = Metrics(
     link_type="mock",
     per_device=[
         PerDeviceMetric(device_id="laptop", ram_used_gb=8.75, ram_peak_gb=9.0, temp_c=None, layer_count=20),
-        PerDeviceMetric(device_id="RZ8N92ZKWHV", ram_used_gb=5.25, ram_peak_gb=5.4, temp_c=48.5, layer_count=12),
+        PerDeviceMetric(device_id="MOCKPHONE01", ram_used_gb=5.25, ram_peak_gb=5.4, temp_c=48.5, layer_count=12),
     ],
     status="running",
     error=None,

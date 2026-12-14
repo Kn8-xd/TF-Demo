@@ -35,9 +35,9 @@ def _check_invariants(plan):
 cfg = load_config()
 gpu = {"gpu_available": True, "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU", "gpu_vram_total_gb": 6.0, "gpu_vram_free_gb": 5.78}
 lap_now = _dev("laptop", "laptop", 6.8, 5.3)
-phone_now = _dev("RZ8N92ZKWHV", "phone", 4.33, 3.33, total=7.34)
+phone_now = _dev("MOCKPHONE01", "phone", 4.33, 3.33, total=7.34)
 lap_high = _dev("laptop", "laptop", 8.5, 7.0)
-phone_high = _dev("RZ8N92ZKWHV", "phone", 4.57, 3.57, total=7.34)
+phone_high = _dev("MOCKPHONE01", "phone", 4.57, 3.57, total=7.34)
 
 checks = []
 def check(name, fn):
