@@ -15,27 +15,39 @@ Known gaps in v1 (marked TODO below, not hidden):
 - link_latency_ms is None (USB round-trip not measured in v1).
 """
 
-import contextlib
-import io
 import json
-import os
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchestrator.cli import _quiet_lock, do_fit, do_status  # noqa: E402
+from backend._util import call_quiet, is_mock  # noqa: E402
+from orchestrator.cli import do_fit, do_status  # noqa: E402
 
 CACHE_TTL_S = 1.0
 _cache = {"value": None, "fetched_at": 0.0, "paused": False}
+_refresh_lock = threading.Lock()
+# Instant tok/s state (audit I5): previous cumulative sample per run.
+_prev_sample = {"run_id": None, "comp_tokens": None, "comp_seconds": None,
+                "rate": 0.0, "rate_at": 0.0}
+# Last measured first-token time from the chat stream (audit: TTFT -1).
+_last_ttft = {"ms": -1, "at": 0.0}
+# /props model name cannot change mid-run; cache per run_id (audit I8).
+_props_cache = {"run_id": None, "model_name": None}
 
 
-def _is_mock():
-    # P1-7: "2" is the fast mock. It must still read as mock here, or
-    # /api/metrics would do a real refresh instead of the mock numbers.
-    return os.environ.get("TETHERFLOW_MOCK", "") in ("1", "2")
+def record_ttft(ms):
+    _last_ttft["ms"] = int(ms)
+    _last_ttft["at"] = time.time()
+
+
+def _ttft_ms():
+    if _last_ttft["ms"] >= 0 and (time.time() - _last_ttft["at"]) < 600:
+        return _last_ttft["ms"]
+    return -1
 
 
 def _read_run_assignments(run_dir):
@@ -52,17 +64,7 @@ def _read_run_assignments(run_dir):
     return assignments if isinstance(assignments, list) else None
 
 
-def _call_quiet(fn, *args):
-    """Call a do_* function (which prints CLI lines) with stdout captured,
-    so the backend's server log is not flooded. Returns the dict."""
-    buf = io.StringIO()
-    # P0-5: redirect_stdout swaps the process-wide sys.stdout, so serialise
-    # concurrent calls with the shared lock or prints leak between requests.
-    with _quiet_lock, contextlib.redirect_stdout(buf):
-        return fn(*args)
-
-
-def _fetch_json(url, timeout=3):
+def _fetch_json(url, timeout=1):
     """GET a JSON endpoint, return the dict or None on any failure."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -73,7 +75,7 @@ def _fetch_json(url, timeout=3):
         return None
 
 
-def _fetch_text(url, timeout=3):
+def _fetch_text(url, timeout=1):
     """GET a text endpoint (Prometheus /metrics), return the text or None."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -147,10 +149,10 @@ def _refresh():
     on any failure it returns a down/failed Metrics dict, so the
     endpoint never 500s."""
     now = int(time.time())
-    if _is_mock():
+    if is_mock():
         return _mock_metrics()
     try:
-        status = _call_quiet(do_status, None)
+        status = call_quiet(do_status, None)
     except Exception:
         status = {"status": "down", "reason": "status failed"}
     model_name = status.get("model") or "unknown"
@@ -195,9 +197,14 @@ def _refresh():
             "status": "failed",
             "error": "TF-API-003: llama-server unreachable (state says up, /health does not answer).",
         }
-    props = _fetch_json(base + "/props") or {}
-    if props.get("model"):
-        model_name = str(props["model"]).split("/")[-1].split("\\")[-1]
+    if _props_cache["run_id"] == run_id and _props_cache["model_name"]:
+        model_name = _props_cache["model_name"]
+    else:
+        props = _fetch_json(base + "/props") or {}
+        if props.get("model"):
+            model_name = str(props["model"]).split("/")[-1].split("\\")[-1]
+            _props_cache["run_id"] = run_id
+            _props_cache["model_name"] = model_name
     metrics = _parse_prometheus(_fetch_text(base + "/metrics"))
     # tokens/sec = completion tokens / completion seconds, when both exist.
     # Metric names vary by llama.cpp version, so try the known names and
@@ -217,9 +224,25 @@ def _refresh():
         if name in metrics:
             prompt_tokens = metrics[name]
             break
+    # Instant rate from the delta since the last sample (audit I5: the
+    # old lifetime average barely moved and did not match the streaming
+    # speed in front of the judges). Idle -> decays to 0 after ~3s.
     tokens_per_sec = 0.0
-    if comp_tokens is not None and comp_seconds is not None and comp_seconds > 0:
-        tokens_per_sec = round(comp_tokens / comp_seconds, 2)
+    now_s = time.time()
+    if comp_tokens is not None and comp_seconds is not None:
+        prev = _prev_sample
+        if (prev["run_id"] == run_id and prev["comp_tokens"] is not None
+                and comp_tokens > prev["comp_tokens"]):
+            d_tokens = comp_tokens - prev["comp_tokens"]
+            d_seconds = comp_seconds - prev["comp_seconds"]
+            if d_seconds > 0.05:
+                prev["rate"] = round(d_tokens / d_seconds, 2)
+                prev["rate_at"] = now_s
+        prev["run_id"] = run_id
+        prev["comp_tokens"] = comp_tokens
+        prev["comp_seconds"] = comp_seconds
+        if now_s - prev["rate_at"] < 3.0:
+            tokens_per_sec = prev["rate"]
     total_tokens = 0
     if comp_tokens is not None:
         total_tokens += int(comp_tokens)
@@ -236,7 +259,7 @@ def _refresh():
     if assignments is None:
         try:
             import argparse
-            plan = _call_quiet(do_fit, argparse.Namespace(model=model_name))
+            plan = call_quiet(do_fit, argparse.Namespace(model=model_name))
             assignments = plan.get("assignments", [])
         except Exception:
             assignments = []
@@ -257,7 +280,7 @@ def _refresh():
         "model_name": model_name,
         "mode": mode,
         "tokens_per_sec": tokens_per_sec,
-        "time_to_first_token_ms": -1,  # TODO: measure on the telemetry path
+        "time_to_first_token_ms": _ttft_ms(),
         "total_tokens": total_tokens,
         "elapsed_ms": _elapsed_ms(status.get("started")),
         "link_latency_ms": None,  # TODO: measure the USB round-trip
@@ -277,18 +300,26 @@ def get_metrics():
         return _cache["value"]
     if _cache["value"] is not None and (now - _cache["fetched_at"]) < CACHE_TTL_S:
         return _cache["value"]
+    # Single-flight (audit I8): concurrent polls past TTL used to each
+    # run a full refresh. One refreshes; the rest serve the stale value.
+    if not _refresh_lock.acquire(blocking=False):
+        if _cache["value"] is not None:
+            return _cache["value"]
+        _refresh_lock.acquire()
     try:
         value = _refresh()
     except Exception:
         value = _cache["value"]
         if value is None:
-            value = _mock_metrics() if _is_mock() else {
+            value = _mock_metrics() if is_mock() else {
                 "schema_version": "1.0", "run_id": "none", "timestamp_unix": int(now),
                 "model_name": "unknown", "mode": "laptop_only", "tokens_per_sec": 0.0,
                 "time_to_first_token_ms": -1, "total_tokens": 0, "elapsed_ms": 0,
                 "link_latency_ms": None, "link_type": "adb", "per_device": [],
                 "status": "failed", "error": "TF-API-003: telemetry refresh failed.",
             }
+    finally:
+        _refresh_lock.release()
     _cache["value"] = value
     _cache["fetched_at"] = now
     return value

@@ -117,7 +117,8 @@
       "enum": [
         "running",
         "done",
-        "failed"
+        "failed",
+        "down"
       ],
       "title": "Status",
       "type": "string"

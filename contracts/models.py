@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from typing import Optional, List, Literal
 
 class DeviceStatus(BaseModel):
@@ -111,7 +111,7 @@ class Metrics(BaseModel):
     link_latency_ms: Optional[float] = None
     link_type: Literal["adb", "tethering", "none", "mock"]
     per_device: List[PerDeviceMetric]
-    status: Literal["running", "done", "failed"]
+    status: Literal["running", "done", "failed", "down"]
     error: Optional[str] = None
 
     @model_validator(mode="after")

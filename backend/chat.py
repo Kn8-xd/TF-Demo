@@ -1,13 +1,20 @@
-# backend/chat.py - Chat proxy (Module 5, Step 6). Forwards a user message to
-# the running llama-server and returns the reply. Non-streaming in v1.
-"""POST /api/chat -> llama-server /v1/chat/completions (OpenAI-compatible).
-Checks the stack is up first (else 503 TF-API-001). In mock mode returns a
-canned reply clearly marked mock. Uses stdlib urllib (no new dependency).
+# backend/chat.py - Chat proxy (Module 5, Step 6; hardened 2026-12-14).
+"""POST /api/chat[/stream] -> llama-server /v1/chat/completions.
+
+Accepts a single message or a full messages[] history (multi-turn:
+judges ask follow-ups). Checks the stack is up first (else 503
+TF-API-001). In mock mode returns a canned reply clearly marked mock.
+Stdlib urllib only.
+
+Audit fixes: timeouts scale with max_tokens (a 2048-token 14B reply
+at ~3 tok/s needs ~680s; the old flat 120s guaranteed failure),
+stream idle deadline (phone death mid-generation used to hang the
+dashboard forever), TimeoutError/OSError converted to TF-API-005
+(they used to escape as bare 500 / dead SSE), stream_options
+include_usage for true token counts, first-token time recorded into
+telemetry so TTFT stops being -1.
 """
-import contextlib
-import io
 import json
-import os
 import sys
 import time
 import urllib.error
@@ -16,58 +23,66 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from orchestrator.cli import _quiet_lock, do_status
+from backend._util import call_quiet, is_mock
+from backend import telemetry
+from orchestrator.cli import do_status
 from orchestrator.errors import TFError
 
 CHAT_URL = "http://127.0.0.1:8080/v1/chat/completions"
+STREAM_IDLE_TIMEOUT_S = 60  # no token for 60s = server/phone is stuck
 
 
-def _is_mock():
-    # P1-7: "2" is the fast mock. It must still read as mock here, or
-    # /api/chat would try a real llama-server call.
-    return os.environ.get("TETHERFLOW_MOCK", "") in ("1", "2")
+def _messages(message, messages):
+    if messages:
+        return [{"role": m["role"], "content": m["content"]} for m in messages]
+    return [{"role": "user", "content": message}]
 
 
-def _call_quiet(fn, *args):
-    buf = io.StringIO()
-    # P0-5: redirect_stdout swaps the process-wide sys.stdout, so serialise
-    # concurrent calls with the shared lock or prints leak between requests.
-    with _quiet_lock, contextlib.redirect_stdout(buf):
-        return fn(*args)
-
-
-def chat_reply(message, max_tokens=256, temperature=0.7):
-    """Return {"reply", "tokens", "elapsed_ms"}. Raises TFError if the stack
-    is down (TF-API-001) or the server does not answer (TF-API-005)."""
-    if _is_mock():
-        return {"reply": "[mock] The capital of France is Paris.", "tokens": 8, "elapsed_ms": 120}
-    # Stack up?
+def _stack_model():
+    """Model name of the running stack, or raise TF-API-001."""
     try:
-        st = _call_quiet(do_status, None)
+        st = call_quiet(do_status, None)
     except Exception:
         st = {"status": "down"}
     if st.get("status") != "up":
         raise TFError("TF-API-001", "stack is down. Press Start first.",
                       "POST /api/start, wait for ready, then chat.")
-    model = st.get("model") or "3B"
+    return st.get("model") or "3B"
+
+
+def _server_error(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return TFError("TF-API-005", "chat server replied HTTP " + str(e.code) + ".",
+                       "read the server log, then run: python tetherflow.py down, then up again.")
+    if isinstance(e, (TimeoutError, OSError)):
+        return TFError("TF-API-005", "chat server stopped responding (timeout).",
+                       "the phone may have died mid-generation; run: python tetherflow.py down, then up again.")
+    return TFError("TF-API-005", "chat server unreachable: " + str(getattr(e, "reason", e)) + ".",
+                   "the stack may have died; run: python tetherflow.py down, then up again.")
+
+
+def chat_reply(message=None, max_tokens=256, temperature=0.7, messages=None):
+    """Return {"reply", "tokens", "elapsed_ms"}. Raises TFError if the
+    stack is down (TF-API-001) or the server does not answer (TF-API-005)."""
+    if is_mock():
+        return {"reply": "[mock] The capital of France is Paris.", "tokens": 8, "elapsed_ms": 120}
+    model = _stack_model()
     payload = json.dumps({
         "model": model,
-        "messages": [{"role": "user", "content": message}],
+        "messages": _messages(message, messages),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": False,
     }).encode("utf-8")
     req = urllib.request.Request(CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
+    # ~1 tok/s worst case + prompt processing headroom, capped at 15 min.
+    timeout = min(900, 60 + max_tokens)
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             body = json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raise TFError("TF-API-005", "chat server replied HTTP " + str(e.code) + ".",
-                      "read the server log, then run: python tetherflow.py down, then up again.")
-    except urllib.error.URLError as e:
-        raise TFError("TF-API-005", "chat server unreachable: " + str(e.reason) + ".",
-                      "the stack may have died; run: python tetherflow.py down, then up again.")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise _server_error(e)
     except (json.JSONDecodeError, ValueError):
         raise TFError("TF-API-005", "chat server gave a bad reply.",
                       "read the server log, then run: python tetherflow.py down, then up again.")
@@ -84,41 +99,31 @@ def chat_reply(message, max_tokens=256, temperature=0.7):
     return {"reply": reply, "tokens": int(tokens), "elapsed_ms": elapsed_ms}
 
 
-def chat_stream(message, max_tokens=256, temperature=0.7):
-    """P2-1: streaming chat. Yields {"token": str} per token as it arrives,
-    then a final {"done": True, "tokens": N, "elapsed_ms": M}. Raises
-    TFError like chat_reply if the stack is down (TF-API-001) or the
-    server does not answer (TF-API-005). Reads llama-server's SSE
-    (stream: true) line by line with stdlib urllib — no new dependency."""
-    if _is_mock():
-        # Canned mock stream: a few tokens with a small delay, so the
-        # dashboard's incremental rendering is actually exercised.
+def chat_stream(message=None, max_tokens=256, temperature=0.7, messages=None):
+    """Streaming chat. Yields {"token": str} per token, then a final
+    {"done": True, "tokens": N, "elapsed_ms": M, "ttft_ms": T}.
+    Raises TFError like chat_reply."""
+    if is_mock():
         for tok in ["[mock] ", "The capital ", "of France ", "is Paris."]:
             time.sleep(0.05)
             yield {"token": tok}
-        yield {"done": True, "tokens": 8, "elapsed_ms": 120}
+        yield {"done": True, "tokens": 8, "elapsed_ms": 120, "ttft_ms": 50}
         return
-    # Stack up?
-    try:
-        st = _call_quiet(do_status, None)
-    except Exception:
-        st = {"status": "down"}
-    if st.get("status") != "up":
-        raise TFError("TF-API-001", "stack is down. Press Start first.",
-                      "POST /api/start, wait for ready, then chat.")
-    model = st.get("model") or "3B"
+    model = _stack_model()
     payload = json.dumps({
         "model": model,
-        "messages": [{"role": "user", "content": message}],
+        "messages": _messages(message, messages),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }).encode("utf-8")
     req = urllib.request.Request(CHAT_URL, data=payload, headers={"Content-Type": "application/json"})
     t0 = time.time()
     tokens = 0
+    ttft_ms = None
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=STREAM_IDLE_TIMEOUT_S) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
@@ -136,16 +141,16 @@ def chat_stream(message, max_tokens=256, temperature=0.7):
                 except (KeyError, IndexError, TypeError):
                     tok = None
                 if tok:
+                    if ttft_ms is None:
+                        ttft_ms = int((time.time() - t0) * 1000)
+                        telemetry.record_ttft(ttft_ms)
                     tokens += 1
                     yield {"token": tok}
                 usage = obj.get("usage") or {}
                 if usage.get("total_tokens"):
                     tokens = int(usage["total_tokens"])
-    except urllib.error.HTTPError as e:
-        raise TFError("TF-API-005", "chat server replied HTTP " + str(e.code) + ".",
-                      "read the server log, then run: python tetherflow.py down, then up again.")
-    except urllib.error.URLError as e:
-        raise TFError("TF-API-005", "chat server unreachable: " + str(e.reason) + ".",
-                      "the stack may have died; run: python tetherflow.py down, then up again.")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise _server_error(e)
     elapsed_ms = int((time.time() - t0) * 1000)
-    yield {"done": True, "tokens": tokens, "elapsed_ms": elapsed_ms}
+    yield {"done": True, "tokens": tokens, "elapsed_ms": elapsed_ms,
+           "ttft_ms": ttft_ms if ttft_ms is not None else -1}

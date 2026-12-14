@@ -6,6 +6,8 @@
 terminates them and reports what was closed. Keep ALLOWLIST in sync with
 free_ram.ps1 (PowerShell) - same apps, same intent.
 """
+import os
+
 import psutil
 
 # Same allowlist as free_ram.ps1. Windows process names, matched case-insensitively.
@@ -36,6 +38,13 @@ def free_ram(dry_run=True):
             continue
     total_mb = round(total_mb, 1)
     closed = False
+    closed_count = 0
+    # Audit I7: close mode must never fire in mock mode (a test run
+    # really terminated the developer's browser).
+    if not dry_run and os.environ.get("TETHERFLOW_MOCK", "") in ("1", "2"):
+        return {"dry_run": True, "processes": found, "total_mb": total_mb,
+                "closed": False, "count": 0,
+                "note": "close refused in mock mode"}
     if not dry_run:
         procs = []
         for item in found:
@@ -46,12 +55,17 @@ def free_ram(dry_run=True):
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
         if procs:
-            _gone, alive = psutil.wait_procs(procs, timeout=3)
+            gone, alive = psutil.wait_procs(procs, timeout=3)
+            closed_count = len(gone)
             for p in alive:
                 try:
                     p.kill()
+                    closed_count += 1
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
-        closed = True
+        closed = closed_count > 0
+    # count = actually closed in close mode (attempted != closed when
+    # AccessDenied); in dry-run it is the would-close count.
     return {"dry_run": dry_run, "processes": found, "total_mb": total_mb,
-            "closed": closed, "count": len(found)}
+            "closed": closed,
+            "count": len(found) if dry_run else closed_count}
