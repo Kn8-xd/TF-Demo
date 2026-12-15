@@ -58,8 +58,8 @@ ok("fit 3B contract")
 # 5. doctor: shape only (mock machine has no phone/binaries)
 r = client.get("/api/doctor")
 d = r.json()
-assert r.status_code == 200 and d["total"] == 11 and len(d["checks"]) == 11
-ok("doctor shape (11 checks)")
+assert r.status_code == 200 and d["total"] == 12 and len(d["checks"]) == 12
+ok("doctor shape (12 checks)")
 
 # 6. models / runs / preflight shapes
 assert client.get("/api/models").status_code == 200

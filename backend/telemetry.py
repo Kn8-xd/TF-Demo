@@ -52,16 +52,22 @@ def _ttft_ms():
 
 def _read_run_assignments(run_dir):
     """Read the layer assignments for this run from run.json (written by
-    do_up, the source of truth for the run). Returns the assignments list,
-    or None if run.json is missing / unreadable / has no assignments."""
+    do_up, the source of truth for the run). Returns (assignments,
+    phone_proof_kb), or (None, 0) if run.json is missing / unreadable /
+    has no assignments. phone_proof_kb is the measured proof from `up`
+    (shell RSS or the agent's proof_delta_kb — already transport-aware
+    when written), so telemetry needs no live adb probe per refresh."""
     if not run_dir:
-        return None
+        return None, 0
     try:
         data = json.loads((Path(str(run_dir)) / "run.json").read_text(encoding="utf-8"))
     except Exception:
-        return None
+        return None, 0
     assignments = data.get("assignments") if isinstance(data, dict) else None
-    return assignments if isinstance(assignments, list) else None
+    if not isinstance(assignments, list):
+        return None, 0
+    proof_kb = data.get("phone_vm_rss_kb") or 0
+    return assignments, proof_kb if isinstance(proof_kb, (int, float)) else 0
 
 
 def _fetch_json(url, timeout=1):
@@ -262,7 +268,7 @@ def _refresh():
     # probe).
     per_device = []
     mode = "laptop_only"
-    assignments = _read_run_assignments(run_dir)
+    assignments, phone_proof_kb = _read_run_assignments(run_dir)
     if assignments is None:
         try:
             import argparse
@@ -271,10 +277,14 @@ def _refresh():
         except Exception:
             assignments = []
     for a in assignments:
+        ram_gb = round(float(a.get("est_ram_gb", 0)), 3)
+        if a.get("device") == "phone" and phone_proof_kb > 0:
+            # Measured proof beats the planner estimate for the phone.
+            ram_gb = round(phone_proof_kb / 1024 / 1024, 3)
         per_device.append({
             "device_id": a.get("device_id", a.get("device", "?")),
-            "ram_used_gb": round(float(a.get("est_ram_gb", 0)), 3),
-            "ram_peak_gb": round(float(a.get("est_ram_gb", 0)), 3),
+            "ram_used_gb": ram_gb,
+            "ram_peak_gb": ram_gb,
             "temp_c": None,  # TODO: live phone probe (see module docstring)
             "layer_count": int(a.get("layer_count", 0)),
         })

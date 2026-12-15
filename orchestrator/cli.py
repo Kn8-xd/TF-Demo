@@ -116,7 +116,7 @@ def _push_phone_binaries(config):
                                "cat /data/local/tmp/.tf-build 2>/dev/null || echo none")
     _lines = _probe.splitlines()
     _stamp = _lines[2].strip() if len(_lines) > 2 else "none"
-    need_binary = not (_lines and _lines[0].strip() == "yes") or _stamp != "b12887"
+    need_binary = not (_lines and _lines[0].strip() == "yes") or _stamp != "b12887-2"
     try:
         _so_count = int(_lines[1].strip()) if len(_lines) > 1 else 0
     except ValueError:
@@ -142,10 +142,10 @@ def _push_phone_binaries(config):
     script = Path(__file__).resolve().parent / "start-rpc.sh"
     # Re-push only when the stamp says the phone copy may be stale;
     # stamp is written LAST, after binary+libs+script (audit2 C6).
-    if need_binary or need_libs or _stamp != "b12887":
+    if need_binary or need_libs or _stamp != "b12887-2":
         adb.run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
         adb.shell(config, "chmod +x /data/local/tmp/start-rpc.sh; "
-                          "echo b12887 > /data/local/tmp/.tf-build")
+                          "echo b12887-2 > /data/local/tmp/.tf-build")
 
 
 def _validate_tensor_split(raw):
@@ -284,8 +284,15 @@ def _diagnose_unhealthy(config, server_port, rpc_port, llama_pid):
         fwd = AdbForward(config, rpc_port)
         if not fwd.is_live():
             return "adb forward for :" + str(rpc_port) + " is gone"
-        if not adb.rpc_server_running(config):
-            return "phone rpc-server died"
+        if adb.rpc_server_running(config):
+            pass  # shell transport alive
+        else:
+            # Agent transport has no rpc-server process to pidof; its
+            # status heartbeat is the liveness signal.
+            status = adb.agent_status(config)
+            if not (status and status.get("state") == "running"
+                    and adb.agent_status_fresh(status)):
+                return "phone RPC server died (shell and agent both down)"
         return "server is up but /health never said ok (still loading a big model?)"
     except TFError:
         return "could not probe the phone (unplugged?)"
@@ -371,23 +378,287 @@ def _spawn_watchdog(config, run_dir, old_pid=None):
     return proc.pid
 
 
-def _phone_setup_worker(config, out):
-    """P2-2: phone setup (push binaries + start rpc-server) for the
-    background thread. Runs Steps 5-6 so their ~6s overlaps the
-    fit-params/temp/ports steps on the main thread. Records
-    out["rpc_pid"] on success or out["error"] on failure. Prints the
-    progress lines as it goes (they interleave with the main thread's
-    lines, which is fine); the final "rpc-server on the phone (PID N)"
-    line is printed by the main thread after the join, with timing."""
+# ------------------------------------------------------- phone transport
+# Two ways the phone can serve ggml RPC on :50052:
+#   shell — rpc-server binary pushed to /data/local/tmp, run via adb
+#           shell. No install; proven on Samsung/Vivo/iQOO.
+#   agent — companion app (agent/TetherFlowAgent.apk) running the same
+#           server in-process. Needed where the OS blocks shell bind
+#           (OnePlus/OxygenOS, Motorola A17 — proven blocked).
+# "auto" reuses a running agent, else tries shell, and falls back to
+# the agent only when the shell log proves bind is blocked. The proof
+# gate (TF-ORCH-016) is identical either way; only the RSS source and
+# the honest label change.
+
+PHONE_CACHE_PATH = REPO_ROOT / ".tetherflow-phone-cache.json"
+AGENT_APK_PATH = REPO_ROOT / "agent" / "TetherFlowAgent.apk"
+AGENT_VERSION_PATH = REPO_ROOT / "agent" / "VERSION"
+_BIND_BLOCKED_LINE = "Failed to create server socket"
+
+
+def _phone_cache_load(path=None):
+    """Capability cache {serial: {shell_bind, agent_version, last_seen}}.
+    A hint only — a corrupt/missing cache just means "probe again"."""
+    try:
+        data = json.loads((path or PHONE_CACHE_PATH).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _phone_cache_update(serial, path=None, **fields):
+    """Merge fields into one phone's cache entry. Never raises: losing
+    the hint costs one re-probe, failing `up` over it would be worse."""
+    if not serial:
+        return
+    try:
+        cache = _phone_cache_load(path)
+        entry = cache.get(serial) if isinstance(cache.get(serial), dict) else {}
+        entry.update(fields)
+        entry["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        cache[serial] = entry
+        (path or PHONE_CACHE_PATH).write_text(json.dumps(cache, indent=2),
+                                              encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _agent_required_version_code(path=None):
+    """required_version_code from agent/VERSION, or None if unreadable.
+    The versionCode encodes the llama.cpp build (b12887), so an older
+    agent on the phone must upgrade before START, not mismatch later."""
+    try:
+        for line in (path or AGENT_VERSION_PATH).read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "required_version_code" and value.strip().isdigit():
+                return int(value.strip())
+    except Exception:
+        pass
+    return None
+
+
+def _agent_alive(status, first_seq):
+    """Proof the agent process is alive right now: heartbeat timestamp
+    fresh, OR heartbeat_seq advanced since we first saw it running.
+    The seq check covers phone/laptop clock skew, which a timestamp
+    comparison alone cannot."""
+    if not status or status.get("state") != "running":
+        return False
+    if adb.agent_status_fresh(status):
+        return True
+    seq = status.get("heartbeat_seq")
+    return isinstance(seq, int) and isinstance(first_seq, int) and seq > first_seq
+
+
+def _wait_agent_running(config, timeout_s):
+    """Poll agent status every 0.5s until state=running AND alive (see
+    _agent_alive). Returns the status dict, or None on timeout. The
+    last status seen is stashed on the function for error messages."""
+    deadline = time.time() + timeout_s
+    first_seq = None
+    last = None
+    while True:
+        last = adb.agent_status(config)
+        if last and last.get("state") == "running":
+            if first_seq is None and isinstance(last.get("heartbeat_seq"), int):
+                first_seq = last["heartbeat_seq"]
+            if _agent_alive(last, first_seq):
+                _wait_agent_running.last_status = last
+                return last
+        if time.time() >= deadline:
+            _wait_agent_running.last_status = last
+            return None
+        time.sleep(0.5)
+
+
+def _reusable_agent(config):
+    """Status dict when an agent is already running (started manually or
+    left by a previous run), else None. One read when nothing runs, so
+    shell phones pay ~nothing; only a running-but-maybe-stale status
+    waits for a heartbeat tick to prove it is not a leftover file."""
+    status = adb.agent_status(config)
+    if not status or status.get("state") != "running":
+        return None
+    if adb.agent_status_fresh(status):
+        return status
+    return _wait_agent_running(config, 3)
+
+
+def _agent_result(status):
+    pid = status.get("pid")
+    return {"rpc_pid": pid, "phone_transport": "agent",
+            "agent_host": status.get("host"), "agent_pid": pid}
+
+
+def _shell_result(pid):
+    return {"rpc_pid": pid, "phone_transport": "shell",
+            "agent_host": None, "agent_pid": None}
+
+
+def _try_shell(config, serial):
+    """Shell transport attempt. Returns (result, bind_blocked, error):
+    exactly one of result/error is set. bind_blocked is True only when
+    the rpc-server log proves the OS refused the bind — that, and only
+    that, justifies falling back to installing an app on the phone."""
     try:
         _push_phone_binaries(config)
         rpc_pid = adb.rpc_server_running(config)
         if rpc_pid:
             print("rpc-server already on the phone.")
-        else:
-            print("starting rpc-server on the phone...")
-            rpc_pid = adb.start_rpc_server(config)
-        out["rpc_pid"] = rpc_pid
+            _phone_cache_update(serial, shell_bind="ok")
+            return _shell_result(rpc_pid), False, None
+        print("starting rpc-server on the phone...")
+        rpc_pid = adb.start_rpc_server(config)
+    except TFError as e:
+        # Did it die because bind is blocked, or for some other reason
+        # (missing lib, bad binary)? Only a start failure (TF-ORCH-008)
+        # gets the log check — a push failure must not be reclassified
+        # by a stale bind line from an earlier run.
+        log = ""
+        if e.code == "TF-ORCH-008":
+            try:
+                log = adb.rpc_server_log(config)
+            except TFError:
+                log = ""
+        if _BIND_BLOCKED_LINE in log:
+            _phone_cache_update(serial, shell_bind="blocked")
+            return None, True, e
+        return None, False, e
+    _phone_cache_update(serial, shell_bind="ok")
+    return _shell_result(rpc_pid), False, None
+
+
+def _start_agent(config, serial):
+    """Agent transport: install/upgrade if needed, START, wait for a
+    live running status. Raises TF-ORCH-018 (install) / TF-ORCH-019
+    (start) with plain-English fixes."""
+    required = _agent_required_version_code()
+    installed = adb.agent_version_code(config)
+    if installed is None or (required is not None and installed < required):
+        if not AGENT_APK_PATH.exists():
+            raise TFError("TF-ORCH-018",
+                          "this phone needs the TetherFlow Agent app, but "
+                          "agent/TetherFlowAgent.apk is missing from the repo.",
+                          "restore agent/TetherFlowAgent.apk (see agent/README.md), then retry.")
+        if installed is not None:
+            print("agent app on the phone is versionCode " + str(installed) +
+                  ", this build needs " + str(required) + " - upgrading...")
+        adb.agent_install(config, AGENT_APK_PATH)
+        installed = adb.agent_version_code(config)
+        if installed is None or (required is not None and installed < required):
+            raise TFError("TF-ORCH-018",
+                          "agent app still not at the needed version after install.",
+                          "open the TetherFlow Agent app once, then retry. "
+                          "If it keeps failing, uninstall it and retry.")
+    # A shell rpc-server holding :50052 would make the agent's bind fail.
+    shell_pid = adb.rpc_server_running(config)
+    if shell_pid:
+        print("stopping shell rpc-server (PID " + str(shell_pid) +
+              ") so the agent can take the port...")
+        adb.shell(config, "kill " + str(shell_pid))
+    print("starting TetherFlow Agent on the phone...")
+    try:
+        adb.agent_start(config)
+    except TFError as e:
+        raise TFError("TF-ORCH-019",
+                      "could not send START to the agent app (" + e.message + ").",
+                      "open the TetherFlow Agent app on the phone, tap Start, then retry.")
+    status = _wait_agent_running(config, 10)
+    if status is None:
+        last = getattr(_wait_agent_running, "last_status", None) or {}
+        detail = ("state=" + str(last.get("state")) +
+                  (", error=" + str(last.get("error")) if last.get("error") else "")
+                  ) if last else "no status file appeared"
+        raise TFError("TF-ORCH-019",
+                      "agent app did not reach running within 10s (" + detail + ").",
+                      "open the TetherFlow Agent app on the phone, tap Start, "
+                      "allow notifications/battery if asked, then retry.")
+    if status.get("host_fallback") == 1 or status.get("wifi_warning") == 1:
+        print("warn: agent could not bind loopback and is on " +
+              str(status.get("host")) + " (accept-filtered to loopback "
+              "peers, auto-stops on its TTL). Prefer Wi-Fi off + USB.")
+    print("agent running on the phone (PID " + str(status.get("pid")) +
+          ", host " + str(status.get("host")) + ").")
+    _phone_cache_update(serial, agent_version=installed)
+    return _agent_result(status)
+
+
+def _phone_setup(config, transport_pref="auto"):
+    """Pick a transport and get the phone serving RPC. Returns the
+    result dict recorded in state/run.json. See the transport notes at
+    the top of this section for the auto order."""
+    pref = transport_pref if transport_pref in ("auto", "shell", "agent") else "auto"
+    try:
+        serial = adb.phone_serial(config)
+    except TFError:
+        serial = ""
+    cache_entry = _phone_cache_load().get(serial) or {}
+
+    # Reuse a running agent first (auto/agent): fastest honest path,
+    # and it is already holding the port.
+    if pref in ("auto", "agent"):
+        status = _reusable_agent(config)
+        if status is not None:
+            print("agent already running on the phone (PID " +
+                  str(status.get("pid")) + ", host " + str(status.get("host")) + ").")
+            return _agent_result(status)
+    if pref == "agent":
+        return _start_agent(config, serial)
+    if pref == "shell":
+        # Explicit shell: stop a running agent so it frees the port.
+        status = adb.agent_status(config)
+        if status and status.get("state") == "running":
+            print("stopping the agent app (--phone-transport shell)...")
+            try:
+                adb.agent_stop(config)
+                time.sleep(0.5)
+            except TFError:
+                pass
+        result, blocked, error = _try_shell(config, serial)
+        if result is not None:
+            return result
+        if blocked:
+            raise TFError("TF-ORCH-008",
+                          "this phone blocks shell bind (rpc-server log: " +
+                          _BIND_BLOCKED_LINE + "), and --phone-transport shell "
+                          "forbids the agent fallback.",
+                          "rerun without --phone-transport shell (auto installs "
+                          "the agent app), or use --phone-transport agent.")
+        raise error
+
+    # auto: skip the doomed shell attempt on a known-blocked phone, but
+    # the cache is a hint — if the agent path fails, retry shell once
+    # before erroring (an OS update may have unblocked bind).
+    if cache_entry.get("shell_bind") == "blocked":
+        print("this phone is known to block shell bind; using the agent app.")
+        try:
+            return _start_agent(config, serial)
+        except TFError as agent_error:
+            print("warn: agent path failed (" + agent_error.message +
+                  "); retrying shell once in case bind works now.")
+            result, _blocked, _error = _try_shell(config, serial)
+            if result is not None:
+                return result
+            raise agent_error
+    result, blocked, error = _try_shell(config, serial)
+    if result is not None:
+        return result
+    if not blocked:
+        raise error
+    print("this phone blocks shell bind; falling back to the agent app.")
+    return _start_agent(config, serial)
+
+
+def _phone_setup_worker(config, out, transport_pref="auto"):
+    """P2-2: phone setup for the background thread. Runs Steps 5-6 so
+    their ~6s overlaps the fit-params/temp/ports steps on the main
+    thread. Records the transport result in `out` on success or
+    out["error"] on failure. Prints progress lines as it goes (they
+    interleave with the main thread's, which is fine); the final
+    "phone serving RPC" line is printed by the main thread after the
+    join, with timing."""
+    try:
+        out.update(_phone_setup(config, transport_pref))
     except Exception as e:
         out["error"] = e
 
@@ -593,10 +864,15 @@ def _do_up(args):
     else:
         print("mode: " + mode + (" (forced split for proof)" if force_split and plan["fit"] == "fits_laptop" else ""))
     use_phone = not mock and mode == "split"
+    # --phone-transport flag wins over [phone] transport in the toml.
+    transport_pref = (getattr(args, "phone_transport", None)
+                      or config.get("phone", {}).get("transport", "auto"))
     _phone_out = {}
     _phone_thread = None
     if use_phone:
-        _phone_thread = threading.Thread(target=_phone_setup_worker, args=(config, _phone_out), daemon=True)
+        _phone_thread = threading.Thread(target=_phone_setup_worker,
+                                         args=(config, _phone_out, transport_pref),
+                                         daemon=True)
         _phone_thread.start()
 
     llama_pid = None
@@ -640,25 +916,51 @@ def _do_up(args):
                 raise TFError("TF-ORCH-005", "Port " + str(port) + " is already in use.", fix)
         # Steps 5-6 ran in the background thread. Join before the forward.
         rpc_pid = None
+        phone_transport = None
+        agent_host = None
+        agent_pid = None
         if use_phone:
             _phone_thread.join()
             joined = True
             if "error" in _phone_out:
                 raise _phone_out["error"]
             rpc_pid = _phone_out.get("rpc_pid")
-            print("rpc-server on the phone (PID " + str(rpc_pid) + ") [" + _t() + "].")
+            phone_transport = _phone_out.get("phone_transport")
+            agent_host = _phone_out.get("agent_host")
+            agent_pid = _phone_out.get("agent_pid")
+            print("phone serving RPC via " + str(phone_transport) +
+                  " (PID " + str(rpc_pid) + ") [" + _t() + "].")
             # Step 7: adb forward + liveness (a reused server must answer).
             fwd = AdbForward(config, rpc_port)
             print("adb forward: " + fwd.ensure() + " [" + _t() + "]")
             if not _rpc_port_answers(rpc_port):
                 print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
-                if rpc_pid and str(rpc_pid).isdigit():
-                    adb.shell(config, "kill " + str(rpc_pid))
-                rpc_pid = adb.start_rpc_server(config)
-                print("rpc-server restarted on the phone (PID " + str(rpc_pid) + ").")
-                if not _rpc_port_answers(rpc_port):
-                    raise TFError("TF-ORCH-008", "rpc-server does not answer on :" + str(rpc_port) + " after a restart.",
-                                  "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
+                if phone_transport == "agent":
+                    # STOP kills the agent process; START is a clean relaunch.
+                    try:
+                        adb.agent_stop(config)
+                        time.sleep(0.5)
+                    except TFError:
+                        pass
+                    try:
+                        serial = adb.phone_serial(config)
+                    except TFError:
+                        serial = ""
+                    _phone_out.update(_start_agent(config, serial))
+                    rpc_pid = _phone_out.get("rpc_pid")
+                    agent_host = _phone_out.get("agent_host")
+                    agent_pid = _phone_out.get("agent_pid")
+                    if not _rpc_port_answers(rpc_port):
+                        raise TFError("TF-ORCH-019", "agent does not answer on :" + str(rpc_port) + " after a restart.",
+                                      "open the TetherFlow Agent app, check it says running, then down + up.")
+                else:
+                    if rpc_pid and str(rpc_pid).isdigit():
+                        adb.shell(config, "kill " + str(rpc_pid))
+                    rpc_pid = adb.start_rpc_server(config)
+                    print("rpc-server restarted on the phone (PID " + str(rpc_pid) + ").")
+                    if not _rpc_port_answers(rpc_port):
+                        raise TFError("TF-ORCH-008", "rpc-server does not answer on :" + str(rpc_port) + " after a restart.",
+                                      "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
         # Step 8: llama-server with the executed split derived from the plan.
         total_layers = plan["total_layers"]
         phone_layers = gpu_layers = cpu_layers = 0
@@ -706,6 +1008,9 @@ def _do_up(args):
             "run_dir": str(run_dir),
             "llama_pid": llama_pid,
             "rpc_pid": rpc_pid,
+            "phone_transport": phone_transport,
+            "agent_host": agent_host,
+            "agent_pid": agent_pid,
             "server_port": server_port,
             "watchdog_pid": old_watchdog_pid,
             "wake_prior": wake_prior,
@@ -718,21 +1023,36 @@ def _do_up(args):
         print("llama-server healthy on :" + str(server_port) + " [" + _t() + "]")
         tokens = first_token(server_port)
         print("first tokens: " + tokens + " [" + _t() + "]")
-        # Self-proof: the phone holds model weights.
+        # Self-proof: the phone holds model weights. Same gate both
+        # transports; agent proof is proof_delta_kb from its status
+        # file, which updates on a 2s heartbeat, so poll up to 6s for
+        # the delta to land instead of reading once and failing a
+        # healthy split.
         proof_kb = 0
         if use_phone:
-            proof_kb = adb.phone_rpc_rss_kb(config)
             expected_kb = int(model.stat().st_size / total_layers * phone_layers / 1024) if total_layers else 0
+            proof_kb = adb.phone_proof_rss_kb(config, phone_transport)
+            if phone_transport == "agent":
+                deadline = time.time() + 6
+                while proof_kb < expected_kb * 0.5 and time.time() < deadline:
+                    time.sleep(0.5)
+                    proof_kb = max(proof_kb,
+                                   adb.phone_proof_rss_kb(config, phone_transport))
             if proof_kb > 0:
-                print("proof: phone holds " + str(round(proof_kb / 1024, 1)) + " MB of model weights. [" + _t() + "]")
+                print("proof: phone holds " + str(round(proof_kb / 1024, 1)) +
+                      " MB of model weights (" + str(phone_transport) + "). [" + _t() + "]")
             if phone_layers > 0 and proof_kb < expected_kb * 0.5:
                 # READY with no phone proof = the demo claim unverified
                 # (audit2 H7). Fail loud, with the numbers.
+                fix = ("check the TetherFlow Agent app still says running, then down + up."
+                       if phone_transport == "agent" else
+                       "check /data/local/tmp/rpc-server.log on the phone, then down + up.")
                 raise TFError("TF-ORCH-016",
-                              "phone proof too small: holds " + str(round(proof_kb / 1024, 1)) +
+                              "phone proof too small (" + str(phone_transport) + "): holds " +
+                              str(round(proof_kb / 1024, 1)) +
                               " MB, expected ~" + str(round(expected_kb / 1024, 1)) +
                               " MB for " + str(phone_layers) + " layers.",
-                              "check /data/local/tmp/rpc-server.log on the phone, then down + up.")
+                              fix)
         assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
         _save_run_json(run_dir, {
             "model": model_name,
@@ -744,6 +1064,9 @@ def _do_up(args):
             "tensor_split": split_arg,
             "first_tokens": tokens,
             "phone_vm_rss_kb": proof_kb,
+            "phone_transport": phone_transport,
+            "agent_host": agent_host,
+            "agent_pid": agent_pid,
             "phone_temp_c": temp,
             "server_port": server_port,
             "rpc_port": rpc_port,
@@ -762,6 +1085,9 @@ def _do_up(args):
             "run_dir": str(run_dir),
             "llama_pid": llama_pid,
             "rpc_pid": rpc_pid,
+            "phone_transport": phone_transport,
+            "agent_host": agent_host,
+            "agent_pid": agent_pid,
             "server_port": server_port,
             "watchdog_pid": watchdog_pid,
             "wake_prior": wake_prior,
@@ -778,7 +1104,9 @@ def _do_up(args):
                 "phone_layers": phone_layers, "gpu_layers": gpu_layers,
                 "cpu_layers": cpu_layers,
                 "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
-                "phone_vm_rss_kb": proof_kb, "phone_temp_c": temp,
+                "phone_vm_rss_kb": proof_kb, "phone_transport": phone_transport,
+                "agent_host": agent_host, "agent_pid": agent_pid,
+                "phone_temp_c": temp,
                 "server_port": server_port, "rpc_port": rpc_port,
                 "rpc_pid": rpc_pid, "llama_pid": llama_pid,
                 "run_dir": str(run_dir), "url": "http://127.0.0.1:" + str(server_port)}
@@ -843,8 +1171,18 @@ def _do_down(args):
             if pid:
                 adb.shell(config, "kill " + pid)
                 print("stopped rpc-server on the phone (PID " + pid + ").")
+            # Agent transport: STOP intent (the agent kills its own
+            # process). Also on --force, where state may be missing but
+            # an agent could still be holding the port. Warn-not-fail:
+            # an unreachable phone must not strand laptop cleanup (I6).
+            if (state or {}).get("phone_transport") == "agent" or args.force:
+                status = adb.agent_status(config)
+                if status and status.get("state") == "running":
+                    adb.agent_stop(config)
+                    print("stopped TetherFlow Agent on the phone (PID " +
+                          str(status.get("pid")) + ").")
     except TFError as e:
-        print("warn: could not reach the phone to stop rpc-server (" + e.message + "). Continuing cleanup.")
+        print("warn: could not reach the phone to stop its RPC server (" + e.message + "). Continuing cleanup.")
     try:
         fwd = AdbForward(config, rpc_port)
         print("adb forward: " + fwd.remove())
@@ -922,19 +1260,43 @@ def do_status(args):
         watchdog_alert = None
     rpc_pid = None
     phone_log_last = None
+    phone_transport = state.get("phone_transport")
+    agent_state = None
+    agent_proof_mb = None
     try:
         if adb.device_present(config):
-            rpc_pid, phone_log_last = adb.rpc_status(config)
-            rpc_pid = rpc_pid or None
-            phone_log_last = phone_log_last or None
-            print("phone rpc-server: " + ("PID " + rpc_pid if rpc_pid else "not running"))
-            if phone_log_last:
-                print("phone log (last line): " + phone_log_last)
+            if phone_transport == "agent":
+                status = adb.agent_status(config)
+                if status:
+                    agent_state = status.get("state")
+                    rpc_pid = status.get("pid")
+                    delta = status.get("proof_delta_kb")
+                    if isinstance(delta, int):
+                        agent_proof_mb = round(delta / 1024, 1)
+                    print("phone transport: agent (state " + str(agent_state) +
+                          ", PID " + str(rpc_pid) + ", host " +
+                          str(status.get("host")) +
+                          (", holds " + str(agent_proof_mb) + " MB"
+                           if agent_proof_mb is not None else "") + ")")
+                else:
+                    print("phone transport: agent (no status file - app not running?)")
+            else:
+                rpc_pid, phone_log_last = adb.rpc_status(config)
+                rpc_pid = rpc_pid or None
+                phone_log_last = phone_log_last or None
+                if phone_transport:
+                    print("phone transport: " + str(phone_transport))
+                print("phone rpc-server: " + ("PID " + rpc_pid if rpc_pid else "not running"))
+                if phone_log_last:
+                    print("phone log (last line): " + phone_log_last)
     except TFError:
         pass
     return {"status": "up", "mode": state.get("mode"), "model": state.get("model"), "started": state.get("started"),
             "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
             "port_listening": port_listening, "health_ok": health_ok,
+            "phone_transport": phone_transport, "agent_state": agent_state,
+            "agent_host": state.get("agent_host"), "agent_pid": state.get("agent_pid"),
+            "agent_proof_mb": agent_proof_mb,
             "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last,
             "watchdog_alert": watchdog_alert,
             # P1-1c: telemetry needs run_dir to find run.json. The state file
@@ -1125,6 +1487,61 @@ def do_doctor(args):
         except TFError as e:
             return False, e.message, False
 
+    def c_agent():
+        """12th check: can this phone serve RPC, and by which transport?
+        Shell bind capability (capability cache, else a live nc probe —
+        only while the stack is down, doctor must not disturb a run)
+        plus agent app installed/version. WARN when the agent is
+        missing but shell works (nothing to install) or when `up` can
+        auto-install it; FAIL only when shell is blocked, the agent is
+        missing/old, AND the APK is absent from the repo — the one
+        combination `up` cannot fix by itself."""
+        try:
+            if not adb.device_present(config):
+                return True, "no phone attached; transport probed on up", True
+            serial = adb.phone_serial(config)
+            entry = _phone_cache_load().get(serial) or {}
+            shell_bind = entry.get("shell_bind")
+            if shell_bind not in ("ok", "blocked"):
+                if stack_up:
+                    shell_bind = "unknown (stack up, not probing)"
+                else:
+                    probe = adb.shell_bind_probe(config)
+                    if probe is True:
+                        shell_bind = "ok"
+                    elif probe is False:
+                        shell_bind = "blocked"
+                    else:
+                        shell_bind = "unknown"
+                    if shell_bind in ("ok", "blocked"):
+                        _phone_cache_update(serial, shell_bind=shell_bind)
+            required = _agent_required_version_code()
+            installed = adb.agent_version_code(config)
+            agent_ok = installed is not None and (
+                required is None or installed >= required)
+            if installed is None:
+                agent_part = "agent app not installed"
+            elif agent_ok:
+                agent_part = "agent app versionCode " + str(installed)
+                status = adb.agent_status(config)
+                if status and status.get("state") == "running":
+                    agent_part += " (running, host " + str(status.get("host")) + ")"
+            else:
+                agent_part = ("agent app versionCode " + str(installed) +
+                              " < required " + str(required))
+            detail = "shell bind " + str(shell_bind) + "; " + agent_part
+            if agent_ok:
+                return True, detail, False
+            if shell_bind == "ok":
+                return True, detail + " (shell works; agent not needed)", True
+            if shell_bind == "blocked" and not AGENT_APK_PATH.exists():
+                return False, detail + "; agent/TetherFlowAgent.apk missing - up cannot fix this", False
+            if shell_bind == "blocked":
+                return True, detail + " (up will install/upgrade the agent)", True
+            return True, detail + " (will probe on up)", True
+        except TFError as e:
+            return True, "could not probe: " + e.message, True
+
     _model_cache = {}
 
     def _model_and_plan():
@@ -1167,6 +1584,7 @@ def do_doctor(args):
     checks = [("python", c_python), ("config", c_config), ("adb", c_adb),
               ("phone", c_phone), ("phone temp", c_temp), ("ports", c_ports),
               ("llama-server", c_llama), ("phone binary", c_phone_binary),
+              ("agent app", c_agent),
               ("model", c_model), ("fit-params", c_fit_params), ("logs", c_logs)]
     with ThreadPoolExecutor(max_workers=len(checks)) as pool:
         outcomes = list(pool.map(lambda item: item[1](), checks))
@@ -1272,11 +1690,16 @@ def do_bench(args):
         if state.get("mode") in ("laptop_only", "cpu_only"):
             phone = {}
         elif adb.device_present(config):
-            phone = {"rss_mb": round(adb.phone_rpc_rss_kb(config) / 1024, 1),
-                     "temp_c": adb.phone_temp_c(config)}
+            # Proof source follows the transport: shell RSS, or the
+            # agent's own proof_delta_kb (same number the gate used).
+            phone = {"rss_mb": round(adb.phone_proof_rss_kb(
+                         config, state.get("phone_transport")) / 1024, 1),
+                     "temp_c": adb.phone_temp_c(config),
+                     "transport": state.get("phone_transport")}
     except TFError:
         phone = {}
     record = {"model": state.get("model"), "mode": state.get("mode") or "split",
+              "phone_transport": state.get("phone_transport"),
               "started": state.get("started"),
               "run_dir": state.get("run_dir"), "max_tokens": max_tokens,
               "median_tok_per_sec": median, "phone": phone, "results": results,
@@ -1333,6 +1756,7 @@ def main(argv=None):
     p_up.add_argument("--no-phone", action="store_true", help="Never use the phone; laptop GPU+CPU only (baseline / phone-dead fallback).")
     p_up.add_argument("--dry-run", action="store_true", help="Print the plan + executed split, start nothing.")
     p_up.add_argument("--tensor-split", default=None, help="Override the phone,laptop split fractions, e.g. 0.333,0.667 (calibration). Default: from the planner.")
+    p_up.add_argument("--phone-transport", choices=("auto", "shell", "agent"), default=None, help="How the phone serves RPC: auto (shell first, agent app fallback), shell, or agent. Default: [phone] transport in tetherflow.toml.")
     p_up.set_defaults(func=cmd_up)
 
     p_down = sub.add_parser("down", help="Stop the stack.")

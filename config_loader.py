@@ -38,6 +38,12 @@ def load_config(path="tetherflow.toml"):
     remote = _need("phone", "remote_path")
     if not remote.startswith("/"):
         raise ValueError("TF-CONFIG-001: [phone] remote_path must start with '/'. Fix: edit tetherflow.toml [phone].")
+    # Phone transport: auto (shell first, agent fallback) is the default
+    # when the key is absent, so old config files keep loading.
+    transport = data.get("phone", {}).get("transport", "auto")
+    if transport not in ("auto", "shell", "agent"):
+        raise ValueError("TF-CONFIG-001: [phone] transport must be \"auto\", \"shell\" or \"agent\". Fix: edit tetherflow.toml [phone].")
+    data.setdefault("phone", {})["transport"] = transport
     return data
 
 def get_adb_path(config):

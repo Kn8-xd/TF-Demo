@@ -32,6 +32,11 @@ adb_path = "platform-tools/adb.exe"
 [phone]
 rpc_binary_name = "rpc-server"
 remote_path = "/data/local/tmp/rpc-server"
+# How the phone serves RPC: "auto" = shell rpc-server first, companion
+# agent app as fallback on phones that block shell bind (OxygenOS /
+# Motorola class). "shell" / "agent" force one path (demo determinism).
+# `up --phone-transport` overrides this for a single run.
+transport = "auto"
 # Optional: pin one phone by serial when several devices are attached.
 # Empty = first device. TETHERFLOW_SERIAL env overrides this.
 serial = ""

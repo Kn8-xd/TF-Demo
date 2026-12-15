@@ -73,8 +73,20 @@ def main():
         ok = _healthy(server_port)
         if ok:
             try:
-                if not adb.rpc_server_running(config):
-                    ok = False
+                if state.get("phone_transport") == "agent":
+                    # No rpc-server process to pidof in agent mode; the
+                    # status heartbeat is the liveness signal. Report
+                    # only — never auto-restart (existing philosophy).
+                    status = adb.agent_status(config)
+                    if not (status and status.get("state") == "running"
+                            and adb.agent_status_fresh(status, max_age_ms=10000)):
+                        ok = False
+                elif state.get("mode") not in ("laptop_only", "cpu_only"):
+                    # Shell transport (also old state files with no
+                    # transport recorded but a split mode).
+                    if not adb.rpc_server_running(config):
+                        ok = False
+                # Laptop-only: /health above is the whole verdict.
             except TFError:
                 ok = False
         if ok:

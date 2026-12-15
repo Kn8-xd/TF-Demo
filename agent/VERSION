@@ -1,0 +1,8 @@
+# TetherFlow Agent version stamp. The CLI reads required_version_code:
+# a phone running an older agent gets upgraded before START, because the
+# versionCode encodes the llama.cpp build and a mismatch breaks the
+# ggml RPC protocol silently. Keep in sync when shipping a new APK.
+agent_version=5.2
+version_code=7
+required_version_code=7
+llama_build=b12887

@@ -210,16 +210,205 @@ def forward_remove(config, port):
 def start_rpc_server(config):
     """Start the rpc-server on the phone (detached). Returns its PID.
     The phone-side script sets LD_LIBRARY_PATH; without it the linker
-    cannot find libggml.so."""
-    shell(config, "nohup /data/local/tmp/start-rpc.sh >/data/local/tmp/rpc-server.log 2>&1 &")
-    # Immediate first check, then 0.1s -> 0.5s backoff (audit speed:
-    # the old sleep-first poll wasted ~0.4s on every up).
+    cannot find libggml.so.
+
+    IPv4 loopback only: ggml RPC is IPv4-only, so the old ::1 retry
+    could never serve a connection (proven 2026-12-15). Phones whose
+    OS blocks shell bind (OxygenOS / Motorola class) fall back to the
+    companion agent app — see the transport selection in cli.py. The
+    caller tells "bind blocked" apart from other deaths via the
+    "Failed to create server socket" line in rpc-server.log."""
+    shell(config, "nohup /data/local/tmp/start-rpc.sh 127.0.0.1"
+          " >/data/local/tmp/rpc-server.log 2>&1 &")
     delay = 0.1
+    pid = ""
     for _ in range(20):
         pid = rpc_server_running(config)
         if pid:
-            return pid
+            break
         time.sleep(delay)
         delay = min(0.5, delay * 1.5)
+    if pid:
+        # Bind failure kills it within ~0.3s; a PID that survives
+        # the stability window is really listening.
+        time.sleep(0.6)
+        if rpc_server_running(config):
+            return pid
     raise TFError("TF-ORCH-008", "rpc-server did not start on the phone.",
                   "run .\\platform-tools\\adb.exe shell cat /data/local/tmp/rpc-server.log")
+
+
+# ---------------------------------------------------------------- agent app
+# Companion agent (agent/TetherFlowAgent.apk): runs the same ggml RPC
+# server in-process via JNI, for phones where adb-shell bind is blocked
+# by the OS. The agent binds loopback-first and falls back internally
+# (accept-filtered), so the laptop just sends START with no host extra.
+# It reports state in a key=value status file (schema 2) and computes
+# its own proof delta (VmRSS minus the baseline it took at START).
+
+AGENT_PACKAGE = "com.tetherflow.agent"
+AGENT_SERVICE = AGENT_PACKAGE + "/.RpcService"
+AGENT_STATUS_PATH = ("/sdcard/Android/data/" + AGENT_PACKAGE +
+                     "/files/agent-status.txt")
+
+# Status fields that are numbers; everything else stays a string.
+_AGENT_INT_FIELDS = {
+    "schema", "host_fallback", "wifi_warning", "rejected_count", "port",
+    "pid", "heartbeat_seq", "updated_at_ms", "vmrss_kb", "baseline_kb",
+    "proof_delta_kb", "threads", "battery_pct", "charging",
+}
+
+
+def phone_serial(config):
+    """Serial of the phone we will talk to: the pinned one if set, else
+    the first attached device, else "". Keys the capability cache."""
+    pinned = _serial(config)
+    if pinned:
+        return pinned
+    found = devices(config)
+    return found[0] if found else ""
+
+
+def parse_agent_status(text):
+    """Parse agent-status.txt (one key=value per line) into a dict, or
+    None when there is no usable status (missing file / no state).
+    Pure function so tests can feed it canned status text."""
+    if not text:
+        return None
+    status = {}
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if key in _AGENT_INT_FIELDS:
+            try:
+                value = int(value)
+            except ValueError:
+                pass  # keep the raw text; callers check types they need
+        elif key == "temp_c":
+            try:
+                value = float(value)
+            except ValueError:
+                pass
+        status[key] = value
+    return status if status.get("state") else None
+
+
+def agent_status(config):
+    """The agent's status dict, or None when the app never ran / the
+    file is gone. A missing file is an answer, not an error."""
+    out = shell(config, "cat " + AGENT_STATUS_PATH + " 2>/dev/null || echo")
+    return parse_agent_status(out)
+
+
+def agent_status_fresh(status, now_ms=None, max_age_ms=6000):
+    """True when the heartbeat is recent. updated_at_ms is the PHONE's
+    clock, so allow the same window of clock skew the other way; the
+    caller also accepts an advancing heartbeat_seq as proof of life."""
+    if not status or status.get("state") != "running":
+        return False
+    updated = status.get("updated_at_ms")
+    if not isinstance(updated, int):
+        return False
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    return abs(now_ms - updated) <= max_age_ms
+
+
+def agent_installed(config):
+    out = shell(config, "pm list packages " + AGENT_PACKAGE + " || echo")
+    return ("package:" + AGENT_PACKAGE) in out
+
+
+def agent_version_code(config):
+    """Installed agent versionCode, or None when not installed. The
+    versionCode encodes the llama.cpp build, so an old agent must be
+    upgraded before START or the RPC protocol will mismatch."""
+    out = shell(config, "dumpsys package " + AGENT_PACKAGE +
+                " 2>/dev/null | grep -m 1 versionCode || echo")
+    for token in out.replace("=", " ").split():
+        if token.isdigit():
+            return int(token)
+    return None
+
+
+def agent_install(config, apk_path):
+    """Install/upgrade the agent APK. Prints the tap warning BEFORE
+    invoking adb: OxygenOS can hang the install on a phone-side
+    confirmation prompt, and a silent 120s wait looks like a freeze."""
+    print("installing the TetherFlow Agent app on the phone "
+          "(one-time; needed because this phone blocks shell bind)...")
+    print("check your phone screen and tap Install/Allow if it asks.")
+    try:
+        out = run_adb(config, ["install", "-r", str(apk_path)], timeout=120)
+    except TFError as e:
+        raise TFError("TF-ORCH-018",
+                      "agent app install failed (" + e.message + ").",
+                      "unlock the phone, tap Install/Allow if a prompt is "
+                      "showing, then retry. Manual fallback: adb install -r "
+                      "agent/TetherFlowAgent.apk")
+    if "Success" not in out:
+        raise TFError("TF-ORCH-018",
+                      "agent app install did not report Success: " +
+                      (out.strip() or "(no output)") + ".",
+                      "unlock the phone, tap Install/Allow if a prompt is "
+                      "showing, then retry.")
+    return out
+
+
+def agent_start(config):
+    """START intent, no host extra: the agent itself does loopback-first
+    with an accept-filtered fallback (proven on Nord 4, host=127.0.0.1)."""
+    shell(config, "am start-foreground-service -n " + AGENT_SERVICE +
+          " -a " + AGENT_PACKAGE + ".START")
+
+
+def agent_stop(config):
+    """STOP intent. The agent kills its own process (ggml has no stop
+    API), so a later START is a clean relaunch."""
+    shell(config, "am start-foreground-service -n " + AGENT_SERVICE +
+          " -a " + AGENT_PACKAGE + ".STOP")
+
+
+def shell_bind_probe(config, port=50053):
+    """Can adb-shell bind a listening socket at all? True/False, or None
+    when the probe itself could not run. Doctor-only, and only when the
+    stack is down: nc holding a port on a live stack would disturb it.
+    `timeout 2 nc -l` still running at the timeout (exit 124) = bind
+    worked; exiting immediately = bind refused by the OS."""
+    out = shell(config, "command -v toybox >/dev/null 2>&1 || "
+                        "{ echo probe:missing; exit 0; }; "
+                        "timeout 2 toybox nc -l -p " + str(port) +
+                        " </dev/null >/dev/null 2>&1; echo probe:$?")
+    for line in out.splitlines():
+        if line.strip().startswith("probe:"):
+            code = line.strip().split(":", 1)[1]
+            if code == "124":
+                return True
+            if code.isdigit():
+                return False
+    return None
+
+
+def phone_proof_rss_kb(config, transport):
+    """Phone proof in KB, whichever transport serves the RPC port.
+    Shell: the rpc-server process RSS. Agent: proof_delta_kb, which the
+    agent computes itself (VmRSS minus its START baseline, so the app
+    overhead never inflates the proof). 0 when nothing proves anything."""
+    if transport == "agent":
+        status = agent_status(config)
+        if not status:
+            return 0
+        delta = status.get("proof_delta_kb")
+        if isinstance(delta, int):
+            return max(0, delta)
+        vmrss = status.get("vmrss_kb")
+        baseline = status.get("baseline_kb")
+        if isinstance(vmrss, int) and isinstance(baseline, int):
+            return max(0, vmrss - baseline)
+        return 0
+    return phone_rpc_rss_kb(config)
