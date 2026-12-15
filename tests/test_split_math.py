@@ -58,6 +58,14 @@ for gpu, cpu, phone in [(10, 10, 10), (0, 36, 0), (48, 0, 0), (5, 30, 13)]:
     assert ngl == gp + ph
 ok("layer conservation")
 
+# Auto laptop-only: fits-laptop plan with force_split=False keeps
+# phone at 0 (native speed); force_split=True forces proof layers.
+ph, gp, cp, ngl, split = execution_split(plan(33, 3, 0), 36, MODEL, CONFIG, force_split=False)
+assert (ph, gp, cp, ngl) == (0, 33, 3, 33), (ph, gp, cp, ngl)
+ph2, gp2, cp2, ngl2, _ = execution_split(plan(33, 3, 0), 36, MODEL, CONFIG, force_split=True)
+assert ph2 == 3 and ph2 + gp2 + cp2 == 36, (ph2, gp2, cp2)
+ok("auto laptop-only vs force-split")
+
 # Integrity: non-GGUF rejected, missing file rejected.
 ok_flag, detail = model_integrity(MODEL)
 assert not ok_flag and "GGUF" in detail

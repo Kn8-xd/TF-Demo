@@ -169,7 +169,7 @@ def _validate_tensor_split(raw):
     return vals[0], vals[1]
 
 
-def execution_split(plan, total_layers, model_path, config):
+def execution_split(plan, total_layers, model_path, config, force_split=True):
     """Derive what llama-server actually runs from the planner's 3-way plan.
 
     Audit C1 (2026-12-14): the old code ran -ngl <total> with a 2-way
@@ -193,7 +193,7 @@ def execution_split(plan, total_layers, model_path, config):
             gpu += n
         else:
             cpu += n
-    if phone == 0:
+    if phone == 0 and force_split:
         # Speed: a handful of layers proves the crossing; every forced
         # layer is USB transfer at load + phone compute per token.
         forced = max(2, total_layers // 12)
@@ -544,6 +544,11 @@ def _do_up(args):
     if getattr(args, "dry_run", False):
         if cpu_only:
             print("dry-run: cpu-only, -ngl 0, all " + str(plan["total_layers"]) + " layers on laptop CPU.")
+        elif plan["fit"] == "fits_laptop" and not getattr(args, "force_split", False):
+            ph, gp, cp, ng, sp = execution_split(
+                plan, plan["total_layers"], model, config, force_split=False)
+            print("dry-run: laptop-only (fits laptop) GPU " + str(gp) + " + CPU " + str(cp) +
+                  " layers; -ngl " + str(ng) + "; phone idle.")
         else:
             ph, gp, cp, ng, sp = execution_split(plan, plan["total_layers"], model, config)
             print("dry-run: phone " + str(ph) + " + GPU " + str(gp) + " + CPU " + str(cp) +
@@ -570,10 +575,24 @@ def _do_up(args):
                 "run_dir": "mock",
                 "url": "http://127.0.0.1:" + str(config["ports"]["llama_server"])}
 
-    # Phone setup in a background thread (P2-2), overlapping the checks
-    # below. cpu-only is a true no-phone fallback now (audit I1): no
-    # thread, no device/temp checks, no forward, no --rpc.
-    use_phone = not mock and not cpu_only
+    # Auto laptop-only (2026-12-15): a model that honestly fits the
+    # laptop runs laptop-only through the TetherFlow interface at
+    # native speed; the phone joins only when its RAM is needed.
+    # --force-split overrides (demo proof), --no-phone forbids phone.
+    force_split = bool(getattr(args, "force_split", False))
+    no_phone = bool(getattr(args, "no_phone", False))
+    if cpu_only:
+        mode = "cpu_only"
+    elif no_phone or (plan["fit"] == "fits_laptop" and not force_split and not override):
+        mode = "laptop_only"
+    else:
+        mode = "split"
+    if mode == "laptop_only":
+        print("mode: laptop-only - model fits the laptop, phone idle. "
+              "Native speed, TetherFlow interface. (--force-split to split anyway.)")
+    else:
+        print("mode: " + mode + (" (forced split for proof)" if force_split and plan["fit"] == "fits_laptop" else ""))
+    use_phone = not mock and mode == "split"
     _phone_out = {}
     _phone_thread = None
     if use_phone:
@@ -601,6 +620,8 @@ def _do_up(args):
             wake_prior = _wake_lock_on(config)
         elif mock:
             print("mock mode: phone is fake, laptop-only run.")
+        elif mode == "laptop_only":
+            print("laptop-only: GPU+CPU on this machine, phone untouched.")
         else:
             print("cpu-only: no phone, no GPU. Laptop CPU only.")
         # Step 4: ports free. Port 50052 may already be held by OUR adb
@@ -651,7 +672,7 @@ def _do_up(args):
             split_arg = []
         else:
             phone_layers, gpu_layers, cpu_layers, ngl, split_arg = execution_split(
-                plan, total_layers, model, config)
+                plan, total_layers, model, config, force_split=(mode == "split"))
             if override:
                 split_arg = ["--tensor-split", str(override[0]) + "," + str(override[1])]
                 phone_layers = int(round(override[0] * ngl))
@@ -715,6 +736,7 @@ def _do_up(args):
         assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
         _save_run_json(run_dir, {
             "model": model_name,
+            "mode": mode,
             "fit": plan["fit"],
             "total_layers": total_layers,
             "assignments": assignments,
@@ -735,6 +757,7 @@ def _do_up(args):
         watchdog_pid = _spawn_watchdog(config, run_dir, old_watchdog_pid)
         pm.save_state({
             "status": "up",
+            "mode": mode,
             "model": model_name,
             "run_dir": str(run_dir),
             "llama_pid": llama_pid,
@@ -749,7 +772,7 @@ def _do_up(args):
         except Exception:
             pass
         print("READY: http://127.0.0.1:" + str(server_port) + " - up log: " + str(run_dir) + " (total " + _t() + ")")
-        return {"status": "ready", "model": model_name, "fit": plan["fit"],
+        return {"status": "ready", "model": model_name, "mode": mode, "fit": plan["fit"],
                 "total_layers": total_layers,
                 "assignments": assignments,
                 "phone_layers": phone_layers, "gpu_layers": gpu_layers,
@@ -909,7 +932,7 @@ def do_status(args):
                 print("phone log (last line): " + phone_log_last)
     except TFError:
         pass
-    return {"status": "up", "model": state.get("model"), "started": state.get("started"),
+    return {"status": "up", "mode": state.get("mode"), "model": state.get("model"), "started": state.get("started"),
             "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
             "port_listening": port_listening, "health_ok": health_ok,
             "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last,
@@ -1234,6 +1257,7 @@ def do_bench(args):
                       "rerun with a sane value, e.g. --max-tokens 128")
     results = []
     print("bench: " + str(state.get("model")) + " on :" + str(server_port) +
+          " mode=" + str(state.get("mode") or "split") +
           ", " + str(len(BENCH_PROMPTS)) + " prompts x " + str(max_tokens) + " tokens, temp 0")
     for i, prompt in enumerate(BENCH_PROMPTS, 1):
         r = _bench_one(server_port, prompt, max_tokens)
@@ -1245,12 +1269,15 @@ def do_bench(args):
     median = rates[len(rates) // 2] if rates else 0.0
     phone = {}
     try:
-        if adb.device_present(config):
+        if state.get("mode") in ("laptop_only", "cpu_only"):
+            phone = {}
+        elif adb.device_present(config):
             phone = {"rss_mb": round(adb.phone_rpc_rss_kb(config) / 1024, 1),
                      "temp_c": adb.phone_temp_c(config)}
     except TFError:
         phone = {}
-    record = {"model": state.get("model"), "started": state.get("started"),
+    record = {"model": state.get("model"), "mode": state.get("mode") or "split",
+              "started": state.get("started"),
               "run_dir": state.get("run_dir"), "max_tokens": max_tokens,
               "median_tok_per_sec": median, "phone": phone, "results": results,
               "at": time.strftime("%Y-%m-%d %H:%M:%S")}
@@ -1260,7 +1287,7 @@ def do_bench(args):
     out_file.write_text(json.dumps(record, indent=2), encoding="utf-8")
     print("bench: median " + str(median) + " tok/s" +
           (" | phone holds " + str(phone["rss_mb"]) + " MB, " + str(phone["temp_c"]) + "C"
-           if phone else " | no phone in this run"))
+           if phone else " | phone idle (laptop-only)"))
     print("bench: evidence " + str(out_file))
     return record
 
@@ -1302,6 +1329,8 @@ def main(argv=None):
     p_up = sub.add_parser("up", help="Start the stack and prove the first token.")
     p_up.add_argument("--model", default="3B", help="Model name or .gguf file (default: 3B).")
     p_up.add_argument("--cpu-only", action="store_true", help="Skip the GPU (laptop CPU only; the phone gets no layers in this build).")
+    p_up.add_argument("--force-split", action="store_true", help="Force phone layers even when the model fits the laptop (demo proof).")
+    p_up.add_argument("--no-phone", action="store_true", help="Never use the phone; laptop GPU+CPU only (baseline / phone-dead fallback).")
     p_up.add_argument("--dry-run", action="store_true", help="Print the plan + executed split, start nothing.")
     p_up.add_argument("--tensor-split", default=None, help="Override the phone,laptop split fractions, e.g. 0.333,0.667 (calibration). Default: from the planner.")
     p_up.set_defaults(func=cmd_up)
