@@ -48,3 +48,19 @@
   cannot hold (capped 50%).
 - Measured: 3B split 10.95 tok/s median, TTFT ~0.5s, up 14.5-16.9s,
   doctor 3.0s, phone proof 162 MB (3 layers) / 567 MB (12 layers).
+
+
+## Speculative decoding ("guessing model") — keep/kill criteria
+
+`up --spec` (or dashboard "Guess model" toggle): Qwen2.5-0.5B draft
+pinned to laptop GPU (`-devd CUDA0 -ngld 99`), target verifies.
+Needs the draft .gguf in `models/` (TF-SPEC-001 if missing).
+
+Keep it ONLY if all hold, measured on the Victus:
+- bench median >= 1.3x baseline (split 2.99 tok/s, laptop-only 5.02)
+- startup grows by <= 5s
+- phone proof unchanged (~640MB for 14B force-split; a jump means
+  draft layers leaked onto the phone — placement bug, stop)
+- temp-0 output unchanged vs spec off
+
+Otherwise leave `[spec] enabled = false` and do not demo it.

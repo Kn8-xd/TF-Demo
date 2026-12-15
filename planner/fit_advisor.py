@@ -23,7 +23,7 @@ def _mock_devices():
     gpu = {"gpu_available": True, "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU", "gpu_vram_total_gb": 6.0, "gpu_vram_free_gb": 5.78}
     return laptop, phone, gpu
 
-def fit_model(model_path, ctx=None, cpu_only=False):
+def fit_model(model_path, ctx=None, cpu_only=False, reserve_vram_gb=0.0):
     # Repo-anchored (audit I2): relative load died when uvicorn was
     # launched from another directory, while doctor still passed.
     cfg = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
@@ -68,7 +68,7 @@ def fit_model(model_path, ctx=None, cpu_only=False):
         laptop.gpu_name = None
         laptop.gpu_vram_total_gb = None
         laptop.gpu_vram_free_gb = None
-    plan = plan_split(info, laptop, phone, gpu, cfg, ctx=ctx)
+    plan = plan_split(info, laptop, phone, gpu, cfg, ctx=ctx, reserve_vram_gb=reserve_vram_gb)
     return plan
 
 if __name__ == "__main__":

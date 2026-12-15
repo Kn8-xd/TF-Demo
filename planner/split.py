@@ -46,7 +46,7 @@ def _layers_for_budget(gbs, start, budget):
         n += 1
     return n
 
-def plan_split(info, laptop, phone, gpu, config, ctx=2048):
+def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0):
     total_layers = int(info["block_count"])
     _validate_planner_config(config, ctx)
     model_gb = float(info["file_size_gb"])
@@ -58,6 +58,11 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048):
     max_phone_pct = float(config["planner"].get("max_phone_share_pct", 50))
     max_phone_layers = int(total_layers * max_phone_pct / 100)
     gpu_headroom = float(config["planner"].get("gpu_headroom_gb", 1.0))
+    # Speculative decoding: draft weights+KV live in VRAM next to the
+    # target's GPU layers, so reserve that space before counting how
+    # many target layers fit. Honest trade: fewer GPU layers, more CPU.
+    reserve_vram_gb = max(0.0, float(reserve_vram_gb or 0.0))
+    gpu_headroom += reserve_vram_gb
     laptop_usable = float(laptop.usable_ram_gb)
     phone_usable = float(phone.usable_ram_gb) if phone else 0.0
     gpu_free = float((gpu or {}).get("gpu_vram_free_gb") or 0.0) if gpu and gpu.get("gpu_available") else 0.0
@@ -88,6 +93,8 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048):
                 SplitAssignment(device="laptop", device_id="laptop", layer_start=gpu_layers, layer_end=total_layers-1, layer_count=cpu_layers, est_ram_gb=round(_range_gb(gbs, gpu_layers, total_layers-1), 2), compute="cpu"),
             ]
             reason = f"Fits on laptop alone: GPU {gpu_layers} layers + CPU {cpu_layers} layers. Needs {total_est}GB, laptop usable {laptop_usable}GB, VRAM free {gpu_free}GB."
+            if reserve_vram_gb:
+                reason += f" Spec reserve {reserve_vram_gb}GB VRAM held for the draft model."
         else:
             assignments = [SplitAssignment(device="laptop", device_id="laptop", layer_start=0, layer_end=total_layers-1, layer_count=total_layers, est_ram_gb=round(_range_gb(gbs, 0, total_layers-1) + overhead, 2), compute="cpu")]
             reason = f"Fits on laptop alone: needs {total_est}GB, laptop usable {laptop_usable}GB."
@@ -131,6 +138,8 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048):
     warnings.append("Pooled speed is bottlenecked by the slowest device (phone) - expect slower tok/s than GPU-only.")
     assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone)
     reason = f"Fits split: GPU {gpu_layers} layers, laptop CPU {laptop_layers} layers, phone {phone_layers} layers. Needs {total_est}GB, pooled usable {round(pooled,2)}GB."
+    if reserve_vram_gb:
+        reason += f" Spec reserve {reserve_vram_gb}GB VRAM held for the draft model."
     return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit="fits_split", assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings, calibration=None, created_at_unix=int(time.time()))
 
 def _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone):

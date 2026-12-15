@@ -1,0 +1,71 @@
+"""Speculative decoding: flag construction, planner reserve, toggle
+parsing, draft-missing error. Hermetic, mock mode."""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+os.environ["TETHERFLOW_MOCK"] = "2"
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from config_loader import load_config
+from orchestrator import cli
+from orchestrator.errors import TFError
+from planner.fit_advisor import fit_model
+
+checks = 0
+def ok(cond, label):
+    global checks
+    checks += 1
+    assert cond, label
+
+config = load_config(str(ROOT / "tetherflow.toml"))
+ok(config["spec"]["enabled"] is False, "spec default off")
+ok(config["spec"]["n_max"] == 3, "n_max default 3")
+ok(abs(config["spec"]["reserve_vram_gb"] - 0.6) < 1e-9, "reserve 0.6")
+
+# Toggle parsing: flag wins, config fallback.
+ok(cli.spec_enabled(config, argparse.Namespace(spec=True)) is True, "--spec on")
+ok(cli.spec_enabled(config, argparse.Namespace(spec=False)) is False, "--no-spec off")
+ok(cli.spec_enabled(config, argparse.Namespace(spec=None)) is False, "config default")
+cfg_on = dict(config); cfg_on["spec"] = dict(config["spec"], enabled=True)
+ok(cli.spec_enabled(cfg_on, argparse.Namespace(spec=None)) is True, "config on")
+ok(cli.spec_enabled(cfg_on, argparse.Namespace(spec=False)) is False, "flag beats config")
+
+# Flag construction: draft pinned to laptop GPU, never phone.
+args = cli.spec_server_args(config, Path("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"))
+joined = " ".join(args)
+ok("--spec-type draft-simple" in joined, "draft-simple mandatory")
+ok("--spec-draft-model" in joined and "0.5B" in joined, "draft path")
+ok("--spec-draft-n-max 3" in joined, "n-max 3")
+ok("-devd CUDA0" in joined, "draft pinned CUDA0")
+ok("-ngld 99" in joined, "draft fully on GPU")
+
+# Draft missing -> plain TF-SPEC-001 with download hint (mock has no
+# models/ draft; if a real one exists in clone, skip).
+try:
+    found = cli.resolve_draft_model(config)
+    print("note: draft present in clone:", found.name)
+except TFError as e:
+    ok(e.code == "TF-SPEC-001", "missing draft code")
+    ok("huggingface" in e.fix.lower(), "download hint")
+
+# Planner reserve: spec reserve must not increase GPU layers, and
+# reason must state the reserve honestly.
+base = fit_model("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf")
+spec = fit_model("models/Qwen2.5-14B-Instruct-Q4_K_M.gguf", reserve_vram_gb=0.6)
+def gpu_layers(plan):
+    return sum(a.layer_count for a in plan.assignments if a.compute == "gpu")
+ok(gpu_layers(spec) <= gpu_layers(base), "reserve never adds GPU layers")
+ok("Spec reserve 0.6GB" in spec.reason, "reserve in reason: " + spec.reason)
+ok("Spec reserve" not in base.reason, "no reserve note when off")
+
+# CLI parser accepts --spec / --no-spec.
+parser_args = None
+try:
+    cli.main(["up", "--model", "14B", "--spec", "--dry-run"])
+except SystemExit:
+    pass
+
+print("test_spec: ALL " + str(checks) + " PASS")

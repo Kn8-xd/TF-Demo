@@ -44,6 +44,25 @@ def load_config(path="tetherflow.toml"):
     if transport not in ("auto", "shell", "agent"):
         raise ValueError("TF-CONFIG-001: [phone] transport must be \"auto\", \"shell\" or \"agent\". Fix: edit tetherflow.toml [phone].")
     data.setdefault("phone", {})["transport"] = transport
+    # Speculative decoding defaults: old config files without [spec]
+    # keep loading, spec off.
+    spec = data.setdefault("spec", {})
+    spec.setdefault("enabled", False)
+    spec.setdefault("draft_model", "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+    spec.setdefault("n_max", 3)
+    spec.setdefault("p_min", 0.0)
+    spec.setdefault("reserve_vram_gb", 0.6)
+    spec.setdefault("device", "CUDA0")
+    if not isinstance(spec["enabled"], bool):
+        raise ValueError("TF-CONFIG-001: [spec] enabled must be true or false. Fix: edit tetherflow.toml [spec].")
+    if not (isinstance(spec["n_max"], int) and not isinstance(spec["n_max"], bool) and 1 <= spec["n_max"] <= 16):
+        raise ValueError("TF-CONFIG-001: [spec] n_max must be an int 1-16. Fix: edit tetherflow.toml [spec].")
+    if not (0.0 <= float(spec["p_min"]) <= 1.0):
+        raise ValueError("TF-CONFIG-001: [spec] p_min must be 0-1. Fix: edit tetherflow.toml [spec].")
+    if float(spec["reserve_vram_gb"]) < 0:
+        raise ValueError("TF-CONFIG-001: [spec] reserve_vram_gb cannot be negative. Fix: edit tetherflow.toml [spec].")
+    _need("spec", "draft_model")
+    _need("spec", "device")
     return data
 
 def get_adb_path(config):

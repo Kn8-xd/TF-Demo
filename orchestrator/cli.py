@@ -169,6 +169,54 @@ def _validate_tensor_split(raw):
     return vals[0], vals[1]
 
 
+def spec_enabled(config, args):
+    """--spec / --no-spec flag wins; else [spec] enabled in the toml.
+    Dashboard passes spec=True/False; CLI default None = config."""
+    flag = getattr(args, "spec", None)
+    if flag is not None:
+        return bool(flag)
+    return bool(config.get("spec", {}).get("enabled", False))
+
+
+def resolve_draft_model(config):
+    """Find the draft .gguf: exact [spec] draft_model name in models/
+    or registered folders, else any *0.5B*Q4_K_M*.gguf (the official
+    Qwen file is lowercase qwen2.5-0.5b-instruct-q4_k_m.gguf)."""
+    from orchestrator import model_registry
+    name = config.get("spec", {}).get("draft_model",
+               "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+    found = model_registry.find_model(config, name)
+    if found is not None:
+        return found
+    for f in model_registry.all_model_files(config):
+        low = f.name.lower()
+        if "0.5b" in low and "q4_k_m" in low:
+            return f
+    models_dir = REPO_ROOT / config["paths"]["models_dir"]
+    raise TFError(
+        "TF-SPEC-001",
+        "speculative decoding is on but the draft model is missing: "
+        + name + " not found in " + str(models_dir) + ".",
+        "download Qwen2.5-0.5B-Instruct Q4_K_M (~0.49GB) from "
+        "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF "
+        "into models, or run without --spec.")
+
+
+def spec_server_args(config, draft_path):
+    """llama-server flags for draft-simple speculative decoding
+    (b12887). CRITICAL: -devd CUDA0 -ngld 99 pins the draft to the
+    laptop GPU. Without the pin, RPC device enumeration can place
+    draft layers on the phone — proof would jump and every draft
+    token would cross USB, killing the speedup."""
+    spec = config.get("spec", {})
+    return ["--spec-type", "draft-simple",
+            "--spec-draft-model", str(draft_path),
+            "--spec-draft-n-max", str(int(spec.get("n_max", 3))),
+            "--spec-draft-p-min", str(float(spec.get("p_min", 0.0))),
+            "-devd", str(spec.get("device", "CUDA0")),
+            "-ngld", "99"]
+
+
 def execution_split(plan, total_layers, model_path, config, force_split=True):
     """Derive what llama-server actually runs from the planner's 3-way plan.
 
@@ -769,6 +817,12 @@ def _do_up(args):
     no longer wedge the next one.
     """
     config = _config()
+    spec_on = spec_enabled(config, args)
+    if spec_on and bool(getattr(args, "cpu_only", False)):
+        raise TFError("TF-SPEC-002",
+                      "--spec pins the draft model to the laptop GPU, so it cannot combine with --cpu-only.",
+                      "drop --cpu-only, or run without --spec.")
+    draft_path = resolve_draft_model(config) if spec_on else None
     override = _validate_tensor_split(getattr(args, "tensor_split", None))
     model = resolve_model(args.model)
     model_name = model.name
@@ -781,6 +835,13 @@ def _do_up(args):
         raise TFError("TF-ORCH-017",
                       "already up with " + str(state.get("model")) + "; you asked for " + model_name + ".",
                       "run: python tetherflow.py down, then up with the new model.")
+    if (state and state.get("status") == "up" and state.get("model") == model_name
+            and bool(state.get("spec")) != spec_on
+            and not getattr(args, "dry_run", False)):
+        raise TFError("TF-ORCH-017",
+                      "already up with spec " + ("on" if state.get("spec") else "off")
+                      + "; you asked for spec " + ("on" if spec_on else "off") + ".",
+                      "run: python tetherflow.py down, then up again.")
     if (state and state.get("status") == "up" and state.get("model") == model_name
             and not getattr(args, "dry_run", False) and not cpu_only):
         server_port = state.get("server_port", config["ports"]["llama_server"])
@@ -796,8 +857,9 @@ def _do_up(args):
     def _t():
         return str(round(time.time() - t0, 1)) + "s"
     try:
+        reserve = float(config.get("spec", {}).get("reserve_vram_gb", 0.6)) if spec_on else 0.0
         plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"],
-                                    cpu_only=cpu_only))
+                                    cpu_only=cpu_only, reserve_vram_gb=reserve))
     except TFError:
         raise
     except (ValueError, FileNotFoundError) as e:
@@ -824,6 +886,10 @@ def _do_up(args):
             ph, gp, cp, ng, sp = execution_split(plan, plan["total_layers"], model, config)
             print("dry-run: phone " + str(ph) + " + GPU " + str(gp) + " + CPU " + str(cp) +
                   " layers; -ngl " + str(ng) + "; split " + str(sp))
+        if spec_on:
+            print("dry-run: spec on, draft " + draft_path.name +
+                  " pinned to " + str(config.get("spec", {}).get("device", "CUDA0")) +
+                  ", n-max " + str(config.get("spec", {}).get("n_max", 3)) + ".")
         print("dry-run: nothing started, phone untouched.")
         return {"status": "dry_run", "model": model_name, "fit": plan["fit"],
                 "total_layers": plan["total_layers"], "assignments": plan.get("assignments", [])}
@@ -863,6 +929,9 @@ def _do_up(args):
               "Native speed, TetherFlow interface. (--force-split to split anyway.)")
     else:
         print("mode: " + mode + (" (forced split for proof)" if force_split and plan["fit"] == "fits_laptop" else ""))
+    if spec_on:
+        print("spec: on - draft " + draft_path.name + " guesses on the laptop GPU, "
+              "target verifies. Phone proof must stay unchanged.")
     use_phone = not mock and mode == "split"
     # --phone-transport flag wins over [phone] transport in the toml.
     transport_pref = (getattr(args, "phone_transport", None)
@@ -992,6 +1061,8 @@ def _do_up(args):
         if use_phone:
             server_args += ["--rpc", "127.0.0.1:" + str(rpc_port)]
         server_args += split_arg
+        if spec_on:
+            server_args += spec_server_args(config, draft_path)
         if use_phone:
             print("starting llama-server: -ngl " + str(ngl) + " offloaded (GPU " + str(gpu_layers) +
                   " + phone " + str(phone_layers) + "), CPU " + str(cpu_layers) +
@@ -1011,6 +1082,8 @@ def _do_up(args):
             "phone_transport": phone_transport,
             "agent_host": agent_host,
             "agent_pid": agent_pid,
+            "spec": spec_on,
+            "draft_model": draft_path.name if draft_path else None,
             "server_port": server_port,
             "watchdog_pid": old_watchdog_pid,
             "wake_prior": wake_prior,
@@ -1067,6 +1140,8 @@ def _do_up(args):
             "phone_transport": phone_transport,
             "agent_host": agent_host,
             "agent_pid": agent_pid,
+            "spec": spec_on,
+            "draft_model": draft_path.name if draft_path else None,
             "phone_temp_c": temp,
             "server_port": server_port,
             "rpc_port": rpc_port,
@@ -1088,6 +1163,8 @@ def _do_up(args):
             "phone_transport": phone_transport,
             "agent_host": agent_host,
             "agent_pid": agent_pid,
+            "spec": spec_on,
+            "draft_model": draft_path.name if draft_path else None,
             "server_port": server_port,
             "watchdog_pid": watchdog_pid,
             "wake_prior": wake_prior,
@@ -1105,6 +1182,8 @@ def _do_up(args):
                 "cpu_layers": cpu_layers,
                 "ngl": ngl, "tensor_split": split_arg, "first_tokens": tokens,
                 "phone_vm_rss_kb": proof_kb, "phone_transport": phone_transport,
+                "spec": spec_on,
+                "draft_model": draft_path.name if draft_path else None,
                 "agent_host": agent_host, "agent_pid": agent_pid,
                 "phone_temp_c": temp,
                 "server_port": server_port, "rpc_port": rpc_port,
@@ -1628,6 +1707,8 @@ def _bench_one(server_port, prompt, max_tokens):
     t0 = time.time()
     first_at = None
     tokens = 0
+    draft_n = None
+    draft_accepted = None
     with urllib.request.urlopen(req, timeout=600) as resp:
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
@@ -1648,12 +1729,21 @@ def _bench_one(server_port, prompt, max_tokens):
             usage = ev.get("usage") or {}
             if usage.get("completion_tokens"):
                 tokens = max(tokens, int(usage["completion_tokens"]))
+            timings = ev.get("timings") or {}
+            if timings.get("draft_n") is not None:
+                draft_n = int(timings["draft_n"])
+                draft_accepted = int(timings.get("draft_n_accepted") or 0)
     total = time.time() - t0
     ttft = (first_at - t0) if first_at else total
     gen = max(0.001, total - ttft)
-    return {"ttft_s": round(ttft, 2), "total_s": round(total, 2),
-            "tokens": tokens,
-            "tok_per_sec": round(tokens / gen, 2) if tokens else 0.0}
+    out = {"ttft_s": round(ttft, 2), "total_s": round(total, 2),
+           "tokens": tokens,
+           "tok_per_sec": round(tokens / gen, 2) if tokens else 0.0}
+    if draft_n is not None:
+        out["draft_n"] = draft_n
+        out["draft_n_accepted"] = draft_accepted
+        out["draft_accept_rate"] = round(draft_accepted / draft_n, 3) if draft_n else None
+    return out
 
 
 def do_bench(args):
@@ -1676,13 +1766,16 @@ def do_bench(args):
     results = []
     print("bench: " + str(state.get("model")) + " on :" + str(server_port) +
           " mode=" + str(state.get("mode") or "split") +
+          " spec=" + ("on" if state.get("spec") else "off") +
           ", " + str(len(BENCH_PROMPTS)) + " prompts x " + str(max_tokens) + " tokens, temp 0")
     for i, prompt in enumerate(BENCH_PROMPTS, 1):
         r = _bench_one(server_port, prompt, max_tokens)
         r["prompt"] = prompt
         results.append(r)
         print("  " + str(i) + ". " + str(r["tok_per_sec"]) + " tok/s, TTFT " +
-              str(r["ttft_s"]) + "s, " + str(r["tokens"]) + " tokens in " + str(r["total_s"]) + "s")
+              str(r["ttft_s"]) + "s, " + str(r["tokens"]) + " tokens in " + str(r["total_s"]) + "s" +
+              (", draft accepted " + str(r["draft_n_accepted"]) + "/" + str(r["draft_n"])
+               if r.get("draft_n") is not None else ""))
     rates = sorted(r["tok_per_sec"] for r in results)
     median = rates[len(rates) // 2] if rates else 0.0
     phone = {}
@@ -1699,6 +1792,8 @@ def do_bench(args):
     except TFError:
         phone = {}
     record = {"model": state.get("model"), "mode": state.get("mode") or "split",
+              "spec": bool(state.get("spec")),
+              "draft_model": state.get("draft_model"),
               "phone_transport": state.get("phone_transport"),
               "started": state.get("started"),
               "run_dir": state.get("run_dir"), "max_tokens": max_tokens,
@@ -1756,6 +1851,8 @@ def main(argv=None):
     p_up.add_argument("--no-phone", action="store_true", help="Never use the phone; laptop GPU+CPU only (baseline / phone-dead fallback).")
     p_up.add_argument("--dry-run", action="store_true", help="Print the plan + executed split, start nothing.")
     p_up.add_argument("--tensor-split", default=None, help="Override the phone,laptop split fractions, e.g. 0.333,0.667 (calibration). Default: from the planner.")
+    p_up.add_argument("--spec", dest="spec", action="store_true", default=None, help="Speculative decoding: 0.5B draft on laptop GPU guesses, target verifies. Default: [spec] enabled in tetherflow.toml.")
+    p_up.add_argument("--no-spec", dest="spec", action="store_false", help="Force speculative decoding off for this run.")
     p_up.add_argument("--phone-transport", choices=("auto", "shell", "agent"), default=None, help="How the phone serves RPC: auto (shell first, agent app fallback), shell, or agent. Default: [phone] transport in tetherflow.toml.")
     p_up.set_defaults(func=cmd_up)
 

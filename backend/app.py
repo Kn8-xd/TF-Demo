@@ -176,6 +176,7 @@ class StartRequest(BaseModel):
     model: str = Field(default="3B", pattern=MODEL_PATTERN)
     cpu_only: bool = False
     force_split: bool = False
+    spec: bool = False
     tensor_split: str | None = Field(
         default=None, max_length=16, pattern=r"^\d+(\.\d+)?,\d+(\.\d+)?$")
 
@@ -341,7 +342,7 @@ def api_fit(model: str = "3B", ctx: int | None = None):
 @app.post("/api/start", status_code=202)
 def api_start(req: StartRequest):
     job, err = jobs.start_job(req.model, req.cpu_only, req.tensor_split,
-                              force_split=req.force_split)
+                              force_split=req.force_split, spec=req.spec)
     if err:
         return JSONResponse(status_code=409, content=err)
     _clear_caches()

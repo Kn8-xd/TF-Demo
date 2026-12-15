@@ -441,6 +441,7 @@
           </select>
           <button class="btn add-folder" id="btnAddFolder" type="button" title="Add a folder of .gguf models from anywhere on disk">+ Folder</button>
           <button class="btn add-folder" id="btnForceSplit" type="button" aria-pressed="false" title="Force phone layers even when the model fits the laptop (demo proof). Off = laptop-only at native speed when it fits.">Force split</button>
+          <button class="btn add-folder" id="btnSpec" type="button" aria-pressed="false" title="Speculative decoding: 0.5B draft model on the laptop GPU guesses tokens, the big model verifies. Needs the draft .gguf in models/.">Guess model</button>
         </div>
         <button class="btn primary" id="btnStart" type="button">Start</button>
         <button class="btn" id="btnStop" type="button">Stop</button>
@@ -646,6 +647,8 @@
   let DEMO_SAFE = false;
   let forceSplit = false;
   try { forceSplit = localStorage.getItem("tf-force-split") === "1"; } catch (_) {}
+  let specOn = false;
+  try { specOn = localStorage.getItem("tf-spec") === "1"; } catch (_) {}
   let chatHistory = [], chatAbort = null;
   const _inflight = {};
   function guarded(name, fn){
@@ -1187,7 +1190,7 @@
     }, 1000);
     const finish = () => { if (startTimer){ clearInterval(startTimer); startTimer = null; } };
     try {
-      await api("/api/start", { method: "POST", body: JSON.stringify({ model: model, force_split: forceSplit }) });
+      await api("/api/start", { method: "POST", body: JSON.stringify({ model: model, force_split: forceSplit, spec: specOn }) });
       for (let i = 0; i < 300; i++){
         await new Promise((r) => setTimeout(r, 1000));
         const st = await refreshStatus();
@@ -1567,6 +1570,7 @@
     try { localStorage.setItem("tf-demo-safe", DEMO_SAFE ? "1" : "0"); } catch (_) {}
     if (DEMO_SAFE){
       forceSplit = true; renderForceSplit();
+      specOn = false; renderSpec();
       themeBeforeDemo = document.documentElement.getAttribute("data-theme") || "ink";
       setTheme("ink", false);
       const demo = modelFiles.find((m) => (m.file || "").includes("14B"));
@@ -1586,6 +1590,18 @@
     forceSplit = !forceSplit;
     try { localStorage.setItem("tf-force-split", forceSplit ? "1" : "0"); } catch (_) {}
     renderForceSplit();
+  function renderSpec(){
+    $("btnSpec").setAttribute("aria-pressed", String(specOn));
+    $("btnSpec").textContent = specOn ? "Guess model ✓" : "Guess model";
+  }
+  $("btnSpec").addEventListener("click", () => {
+    specOn = !specOn;
+    try { localStorage.setItem("tf-spec", specOn ? "1" : "0"); } catch (_) {}
+    renderSpec();
+    log(specOn ? "Guess model on: 0.5B draft guesses on the laptop GPU, big model verifies."
+               : "Guess model off.", "act");
+  });
+  renderSpec();
     log(forceSplit ? "Force split on: phone takes layers even if the model fits the laptop."
                    : "Force split off: fitting models run laptop-only at native speed.", "act");
   });

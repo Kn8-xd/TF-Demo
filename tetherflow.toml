@@ -45,3 +45,16 @@ serial = ""
 wake_lock = true
 temp_warn_c = 45
 temp_max_c = 50
+
+[spec]
+# Speculative decoding ("guessing model"): a small draft model on the
+# laptop GPU guesses tokens, the big model verifies them in one pass.
+# Default OFF; `up --spec` / dashboard toggle turns it on per run.
+# Draft is pinned to the laptop GPU (-devd CUDA0 -ngld 99) so it can
+# never split onto the phone; phone proof must stay unchanged.
+enabled = false
+draft_model = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+n_max = 2
+p_min = 0.0
+reserve_vram_gb = 0.0
+device = "CUDA0"
