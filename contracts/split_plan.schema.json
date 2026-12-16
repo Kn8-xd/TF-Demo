@@ -3,6 +3,10 @@
     "SplitAssignment": {
       "properties": {
         "device": {
+          "enum": [
+            "laptop",
+            "phone"
+          ],
           "title": "Device",
           "type": "string"
         },

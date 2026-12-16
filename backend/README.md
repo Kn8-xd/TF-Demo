@@ -26,9 +26,9 @@ Binds `127.0.0.1` only (never `0.0.0.0`). The dashboard (single-file
 | GET | `/api/status` | Stack state + current/last start job (`job` field). |
 | GET | `/api/devices` | Laptop + phone `DeviceStatus` list (mock: 2 fake devices). |
 | GET | `/api/fit?model=3B&ctx=2048` | `SplitPlan` for a model (query params). |
-| POST | `/api/start` | Start the stack in the background. Returns `202` + `job_id` at once; poll `/api/status` for `ready`/`failed`. Body `{"model", "cpu_only", "tensor_split"}`. Second start while one runs, or while already up, is `409 TF-API-002`. |
+| POST | `/api/start` | Start the stack in the background. Returns `202` + `job_id` at once; poll `/api/status` for `ready`/`failed`. Body `{"model", "cpu_only", "force_split", "spec", "tensor_split"}`. Second start while one runs, or while already up, is `409 TF-API-002`. |
 | POST | `/api/stop` | Stop the stack (`do_down`). Returns `{"status": "down", ...}`. |
-| GET | `/api/doctor` | The 11 doctor checks, run in parallel (`passed`/`failed`/`warned`/`total`), 10s cache. |
+| GET | `/api/doctor` | The 12 doctor checks, run in parallel (`passed`/`failed`/`warned`/`total`), 25s cache. |
 | GET | `/api/models` | GGUF files in `models/` with size + fit verdict. |
 | GET | `/api/preflight?model=3B` | Status + devices + fit + doctor in one call (cached). |
 | GET | `/api/runs` | Recent run history from `logs/*/run.json`. |

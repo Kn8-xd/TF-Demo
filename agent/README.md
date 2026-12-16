@@ -27,7 +27,7 @@ can still connect via loopback. Prefer Wi-Fi off + USB, stop when done.
 
 ```powershell
 .\platform-tools\adb.exe install -r agent\TetherFlowAgent.apk
-.\platform-tools\adb.exe shell am start-foreground-service -n com.tetherflow.agent/.RpcService -a com.tetherflow.agent.START
+.\platform-tools\adb.exe shell am start-foreground-service -n com.tetherflow.agent/.RpcService -a com.tetherflow.agent.START --ei port 18080
 .\platform-tools\adb.exe shell cat /sdcard/Android/data/com.tetherflow.agent/files/agent-status.txt
 .\platform-tools\adb.exe shell am start-foreground-service -n com.tetherflow.agent/.RpcService -a com.tetherflow.agent.STOP
 ```

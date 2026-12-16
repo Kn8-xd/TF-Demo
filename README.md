@@ -5,8 +5,8 @@
 TetherFlow splits a large language model by layers across a laptop and an
 Android phone over a USB cable. The laptop runs its layers on GPU/CPU; the
 phone holds and computes the rest in its RAM, via llama.cpp RPC. No root, no
-custom ROM, no app to install on the phone, no cloud — fully offline after
-one-time setup.
+custom ROM, no app needed on most phones (auto companion APK fallback if the
+phone's OS blocks shell sockets), no cloud — fully offline after one-time setup.
 
 A 14B model at Q4 needs ~8.5 GB. Most student laptops can't spare that. An
 old phone in a drawer has 4+ GB sitting idle. TetherFlow pools them.

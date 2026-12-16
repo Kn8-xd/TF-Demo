@@ -6,11 +6,13 @@ server, the USB forward, and llama-server — and proves the phone did work.
 ## Public interface
 
 ```powershell
-python tetherflow.py up [--model 3B] [--cpu-only] [--tensor-split 0.333,0.667]
+python tetherflow.py up [--model 3B] [--force-split] [--spec] [--no-phone] [--cpu-only] [--phone-transport auto|shell|agent] [--tensor-split 0.333,0.667]
 python tetherflow.py down [--force]
 python tetherflow.py status
 python tetherflow.py fit [--model 3B]
-python tetherflow.py doctor
+python tetherflow.py doctor [--model 3B]
+python tetherflow.py models [--add <folder>] [--remove <folder>]
+python tetherflow.py bench [--max-tokens 128]
 ```
 
 - `up` — fit-gate (refuses `does_not_fit`) → device + temp guard → push
@@ -23,9 +25,10 @@ python tetherflow.py doctor
   verifies both ports are free. `--force` kills by image name.
 - `status` — PIDs, ports, health, phone rpc-server PID + last log line.
 - `fit` — the planner verdict for a model (thin wrapper over Module 2).
-- `doctor` — 10 checks (Python, config, adb, phone, temp, ports,
-  llama-server version, phone binary, model, logs).
-- `bench` — stub for Module 7, not wired yet.
+- `doctor` — 12 checks (Python, config, adb, phone, temp, ports,
+  llama-server version, phone binary, agent app, model, fit-params, logs).
+- `bench` — runs 3 fixed temp-0 prompts against the live stack, reports
+  median tok/s + TTFT + phone proof/temp, writes JSON in `bench/results/`.
 
 ## Files
 

@@ -7,11 +7,9 @@ In mock mode (TETHERFLOW_MOCK=1) it returns the Module 1 mock numbers,
 so the backend is testable with no hardware.
 
 Known gaps in v1 (marked TODO below, not hidden):
-- Phone temp / battery are None (live probe not wired in yet; the
-  dashboard shows "--" for them, per ARCHITECTURE.md). The follow-up
-  wires in the planner's device probe (or a do_status extension).
-- time_to_first_token_ms is -1 (not yet measured on the telemetry path;
-  the contract allows -1 = "not yet produced").
+- Per-device `temp_c` inside `/api/metrics` is None (live phone temperature
+  + battery are served on `/api/devices` every 4s so telemetry never spawns
+  adb per second during generation).
 - link_latency_ms is None (USB round-trip not measured in v1).
 """
 
@@ -301,7 +299,7 @@ def _refresh():
         "total_tokens": total_tokens,
         "elapsed_ms": _elapsed_ms(status.get("started")),
         "link_latency_ms": None,  # TODO: measure the USB round-trip
-        "link_type": "adb",
+        "link_type": "none" if mode == "laptop_only" else "adb",
         "per_device": per_device,
         "status": "running",
         "error": None,
@@ -310,8 +308,7 @@ def _refresh():
 
 def get_metrics():
     """Return the cached Metrics dict if it is fresh (<1s old), else
-    refresh it. While paused (Module 7 benchmark) it returns the last
-    cached value instead of fetching. Never raises."""
+    refresh it. Never raises."""
     now = time.time()
     if _cache["value"] is not None and (now - _cache["fetched_at"]) < CACHE_TTL_S:
         return _cache["value"]

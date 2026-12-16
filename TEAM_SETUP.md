@@ -39,7 +39,7 @@ The project folder from Drive has only the code. The big files are too big for G
 4. **The 3B test model**
    - Download: https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf
    - This is about 1.9 GB, so it'll take a while. Create a folder called `models` inside the project folder and put the downloaded file in it. (So you end up with `models\Qwen2.5-3B-Instruct-Q4_K_M.gguf`.)
-5. **The 14B model (the real demo model)** — about 8.5 GB. It's NOT available to download yet. Do NOT download it yourself. Ashrafullah will give it to you on a USB drive when it's ready, and you'll drop it into the `models` folder.
+5. **The 14B model (the demo primary) + optional 0.5B draft (for `--spec`)** — `Qwen2.5-14B-Instruct-Q4_K_M.gguf` (8,988,110,976 bytes, ~8.4 GiB) from `bartowski/Qwen2.5-14B-Instruct-GGUF` (copy from USB drive if already shared), and optionally `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (~0.37 GiB) into `models\` if testing speculative decoding (`--spec`).
 
 After all that, your project folder should look like this:
 
@@ -79,13 +79,13 @@ If you'd rather run it from VS Code instead of a plain terminal, it works the sa
    (and so on for `fit`, `up`, `down`, and `status`.)
 4. If VS Code asks you to pick a Python interpreter, choose the one in the `.venv` folder (`.venv\Scripts\python.exe`). If it doesn't ask, don't worry about it — activating the venv in the terminal is enough.
 5. Don't just press VS Code's "Run" button on `tetherflow.py` — the commands need arguments (like `up --model 3B`), so run them from the terminal instead.
-6. When you run `up`, a separate terminal window might pop up outside VS Code. That's the watchdog (it watches the server and restarts it if it dies). It's normal — leave it alone, and it closes when you run `down`.
+6. The watchdog runs quietly in the background (no console popup needed) and exits when you run `down`. If your phone blocks shell sockets (some OnePlus/Motorola builds), `up` will automatically install `agent\TetherFlowAgent.apk` — just watch the phone screen and tap Install/Allow if prompted.
 
 ## What each command does
 
-- `python tetherflow.py doctor` — Runs 10 health checks (Python, config, ADB, phone, temperature, ports, server, phone files, model, logs). If it says 10/10 PASS, you're good to go. Run this first whenever something seems wrong.
+- `python tetherflow.py doctor` — Runs 12 health checks (Python, config, ADB, phone, temperature, ports, server, phone files, agent app, model, fit-params, logs). If it says 0 FAIL (advisory WARN on `agent app` or `fit-params` is normal on shell phones), you're good to go. Run this first whenever something seems wrong.
 - `python tetherflow.py fit --model 3B` — Asks the planner: does the 3B model fit, and how will it be split? It prints the answer (fits on the laptop, fits split across laptop + phone, or doesn't fit) and the reason. This doesn't start anything — it's just a check.
-- `python tetherflow.py up --model 3B` — Starts everything: checks the plan, starts the server on the phone, connects over USB, starts the AI server on the laptop, and proves the phone is doing work. When you see `READY: http://127.0.0.1:8080` and `proof: phone holds ~160 MB` (3 forced layers on a GPU laptop; more on CPU-only), it's running. For the dashboard (model dropdown, live tok/s, chat), double-click `start.bat` and use http://127.0.0.1:8000/ — models can live in any folder via **+ Folder**. (It takes about a minute to load — that's normal.) An extra terminal tab also opens with `up` — that is the watchdog keeping the phone server alive, leave it alone.
+- `python tetherflow.py up --model 3B` — Starts everything: checks the plan, runs laptop-only when it fits (add `--force-split` to force layers onto the phone over USB), starts `llama-server`, and proves the phone holds real weights (`proof: phone holds ... MB`). For the dashboard (model dropdown, live tok/s, chat), double-click `start.bat` and use http://127.0.0.1:8000/ — models can live in any folder via **+ Folder**. (14B takes ~30–60s to load — that's normal.)
 - `python tetherflow.py down` — Stops everything the `up` command started and frees the ports. Always run this when you're done.
 - `python tetherflow.py status` — Shows whether the stack is up or down.
 
@@ -93,8 +93,8 @@ If you'd rather run it from VS Code instead of a plain terminal, it works the sa
 
 You're testing, not coding. Here's what helps most:
 
-1. Run `doctor` — does it say 10/10? If not, copy the exact output and send it to Ashrafullah.
-2. Run `up --model 3B` — does it reach READY? How long did it take? Copy the full output.
+1. Run `doctor` — does it report 0 FAIL (`12/12 PASS` or `10-11/12 PASS` with `WARN` only on `agent app` / `fit-params`)? If not, copy the exact output and send it to Ashrafullah.
+2. Run `up --model 3B --force-split` (or `up --model 14B --force-split`) — does it reach READY? How long did it take? Copy the full output.
 3. Open the dashboard (start.bat → http://127.0.0.1:8000/) and ask the model a few questions in the built-in chat. Does it answer? Is it slow? Does it make sense?
 4. Run `down` — does it say "down: clean"?
 5. If anything fails, don't try to fix the code. Copy the exact error message (the full text) and send it to Ashrafullah along with what you were doing when it happened.
