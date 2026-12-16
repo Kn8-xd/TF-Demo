@@ -23,11 +23,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend._util import call_quiet, is_mock  # noqa: E402
-from orchestrator.cli import do_fit, do_status  # noqa: E402
+from orchestrator.cli import do_fit  # noqa: E402
 
 CACHE_TTL_S = 1.0
 _cache = {"value": None, "fetched_at": 0.0}
 _refresh_lock = threading.Lock()
+_ttft_lock = threading.Lock()
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _urlopen_local(url, timeout=1):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(url, timeout=timeout)
+    return _DIRECT_OPENER.open(url, timeout=timeout)
 # Instant tok/s state (audit I5): previous cumulative sample per run.
 _prev_sample = {"run_id": None, "comp_tokens": None, "comp_seconds": None,
                 "rate": 0.0, "rate_at": 0.0}
@@ -38,14 +47,16 @@ _props_cache = {"run_id": None, "model_name": None}
 
 
 def record_ttft(ms):
-    _last_ttft["ms"] = int(ms)
-    _last_ttft["at"] = time.time()
+    with _ttft_lock:
+        _last_ttft["ms"] = int(ms)
+        _last_ttft["at"] = time.time()
 
 
 def _ttft_ms():
-    if _last_ttft["ms"] >= 0 and (time.time() - _last_ttft["at"]) < 600:
-        return _last_ttft["ms"]
-    return -1
+    with _ttft_lock:
+        if _last_ttft["ms"] >= 0 and (time.time() - _last_ttft["at"]) < 600:
+            return _last_ttft["ms"]
+        return -1
 
 
 def _read_run_assignments(run_dir):
@@ -71,7 +82,7 @@ def _read_run_assignments(run_dir):
 def _fetch_json(url, timeout=1):
     """GET a JSON endpoint, return the dict or None on any failure."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _urlopen_local(url, timeout=timeout) as r:
             if r.status != 200:
                 return None
             return json.loads(r.read().decode("utf-8"))
@@ -82,7 +93,7 @@ def _fetch_json(url, timeout=1):
 def _fetch_text(url, timeout=1):
     """GET a text endpoint (Prometheus /metrics), return the text or None."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _urlopen_local(url, timeout=timeout) as r:
             if r.status != 200:
                 return None
             return r.read().decode("utf-8")
@@ -240,8 +251,9 @@ def _refresh():
             # New run: previous rate/TTFT must not bleed across (#10).
             prev["rate"] = 0.0
             prev["rate_at"] = 0.0
-            _last_ttft["ms"] = -1
-            _last_ttft["at"] = 0.0
+            with _ttft_lock:
+                _last_ttft["ms"] = -1
+                _last_ttft["at"] = 0.0
         if (prev["run_id"] == run_id and prev["comp_tokens"] is not None
                 and comp_tokens > prev["comp_tokens"]):
             d_tokens = comp_tokens - prev["comp_tokens"]
@@ -333,6 +345,6 @@ def get_metrics():
     finally:
         _refresh_lock.release()
     _cache["value"] = value
-    _cache["fetched_at"] = now
+    _cache["fetched_at"] = time.time()
     return value
 

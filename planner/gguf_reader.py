@@ -7,10 +7,13 @@ fits read the cache (~0.01s) instead of re-parsing. The cache is only a
 speedup: a miss, a corrupt cache, or a changed file just re-parses.
 """
 import json
+import os
+import threading
 from pathlib import Path
 from gguf import GGUFReader
 
 _CACHE_FILE = ".tetherflow-ggufcache.json"
+_CACHE_LOCK = threading.Lock()
 
 
 def _cache_path():
@@ -30,7 +33,10 @@ def _load_cache():
 
 def _save_cache(cache):
     try:
-        _cache_path().write_text(json.dumps(cache), encoding="utf-8")
+        p = _cache_path()
+        tmp = p.with_name(p.name + "." + str(os.getpid()) + ".tmp")
+        tmp.write_text(json.dumps(cache), encoding="utf-8")
+        os.replace(tmp, p)
     except Exception:
         pass
 
@@ -117,15 +123,16 @@ def read_gguf_info(path):
     # Cache hit: same file (path + size + mtime) -> return the stored info.
     # The cache only ever stores a successful parse, so a hit is safe.
     key = str(p.resolve())
-    try:
-        st = p.stat()
-        entry = _load_cache().get(key)
-        if isinstance(entry, dict) and entry.get("size") == st.st_size and entry.get("mtime") == st.st_mtime:
-            info = entry.get("info")
-            if isinstance(info, dict) and info.get("block_count"):
-                return info
-    except Exception:
-        pass
+    with _CACHE_LOCK:
+        try:
+            st = p.stat()
+            entry = _load_cache().get(key)
+            if isinstance(entry, dict) and entry.get("size") == st.st_size and entry.get("mtime") == st.st_mtime:
+                info = entry.get("info")
+                if isinstance(info, dict) and info.get("block_count"):
+                    return info
+        except Exception:
+            pass
     # Cache miss: parse with GGUFReader (slow, ~11s on the 3B) and store it.
     reader = GGUFReader(str(p))
     arch = _get(reader, "general.architecture")
@@ -162,12 +169,13 @@ def read_gguf_info(path):
     info["per_layer_gb"] = per_layer
     info["overhead_gb"] = overhead
     info["per_layer_source"] = source
-    try:
-        cache = _load_cache()
-        cache[key] = {"size": p.stat().st_size, "mtime": p.stat().st_mtime, "info": info}
-        _save_cache(cache)
-    except Exception:
-        pass
+    with _CACHE_LOCK:
+        try:
+            cache = _load_cache()
+            cache[key] = {"size": p.stat().st_size, "mtime": p.stat().st_mtime, "info": info}
+            _save_cache(cache)
+        except Exception:
+            pass
     return info
 
 if __name__ == "__main__":

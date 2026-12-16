@@ -265,10 +265,11 @@ def start_rpc_server(config):
     "nohup: exec start-rpc.sh: No such file" until a manual push
     (proven 2026-12-16). Any phone, first try, no manual steps."""
     script = Path(__file__).resolve().parent / "start-rpc.sh"
+    use_cache = "1" if config.get("phone", {}).get("rpc_cache", True) else "0"
     run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
     shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
     shell(config, "nohup /data/local/tmp/start-rpc.sh 127.0.0.1 "
-          + str(config["ports"]["rpc_server"])
+          + str(config["ports"]["rpc_server"]) + " " + use_cache
           + " </dev/null >/data/local/tmp/rpc-server.log 2>&1 &")
     delay = 0.1
     pid = ""

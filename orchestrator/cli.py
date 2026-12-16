@@ -30,12 +30,15 @@ from planner.fit_advisor import fit_model  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "tetherflow.toml"
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ORIG_URLOPEN = urllib.request.urlopen
 
-# P0-5: one shared lock for the backend's _call_quiet helpers. They capture
-# stdout with contextlib.redirect_stdout, which swaps the process-wide
-# sys.stdout (not thread-local). Without this lock, two requests running at
-# once (dashboard polling /api/status while a chat or metrics call runs)
-# can leak prints to the real stdout or leave it pointing at a closed
+
+def _urlopen_local(url_or_req, timeout=3):
+    """Open local 127.0.0.1 URL bypassing HTTP(S)_PROXY unless urlopen was monkeypatched."""
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(url_or_req, timeout=timeout)
+    return _DIRECT_OPENER.open(url_or_req, timeout=timeout)
 
 
 def _config():
@@ -93,32 +96,24 @@ def _local_android_binaries(config):
             break
     if binary is None:
         binary = local_dir / config["phone"]["rpc_binary_name"]
-    libs = sorted(local_dir.glob("*.so"))
+    ggml_libs = sorted(local_dir.glob("libggml*.so"))
+    libs = ggml_libs if ggml_libs else sorted(local_dir.glob("*.so"))
     return local_dir, binary, libs
 
 
-def _phone_so_count(config):
-    out = adb.shell(config, "ls /data/local/tmp/*.so 2>/dev/null | wc -l")
-    try:
-        return int(out.strip())
-    except ValueError:
-        return 0
-
-
 def _push_phone_binaries(config):
-    """Push the rpc-server binary + libs + launcher when anything is
-    missing. The .so set is checked by count every run: a deleted lib
-    used to fail later as a linker error blamed on the wrong thing."""
+    """Push the rpc-server binary + required libggml*.so libs + launcher
+    when missing. Pushes only libggml*.so (~55 MB vs ~291 MB total) when
+    available, saving ~236 MB over USB on fresh phones."""
     _local_dir, binary, libs = _local_android_binaries(config)
     remote = config["phone"]["remote_path"]
     if not binary.exists():
         raise TFError("TF-ORCH-010", "phone binary not found locally: " + str(binary) + ".",
                       "check [paths] android_bin_dir in tetherflow.toml (Module 3 build).")
     # One combined shell call (exists + .so count + build stamp).
-    # The stamp catches a stale rpc-server from an older llama.cpp build:
-    # count-only checks passed it, then the RPC protocol mismatched (F).
+    lib_glob = "libggml*.so" if all(p.name.startswith("libggml") for p in libs) and libs else "*.so"
     _probe = adb.shell(config, "test -f " + remote + " && echo yes || echo no; "
-                               "ls /data/local/tmp/*.so 2>/dev/null | wc -l; "
+                               "ls /data/local/tmp/" + lib_glob + " 2>/dev/null | wc -l; "
                                "cat /data/local/tmp/.tf-build 2>/dev/null || echo none")
     _lines = _probe.splitlines()
     _stamp = _lines[2].strip() if len(_lines) > 2 else "none"
@@ -129,10 +124,10 @@ def _push_phone_binaries(config):
         _so_count = 0
     need_libs = _so_count != len(libs)
     if need_binary or need_libs:
-        # Never overwrite files under a running rpc-server: the old
-        # process keeps serving with a fresh stamp (audit2 C6).
+        # Kill existing rpc-server safely via pidof (never pkill -f, which
+        # matches its own sh -c command string on Android).
         try:
-            adb.shell(config, "pkill -f rpc-server || true")
+            adb.shell(config, 'p=$(pidof rpc-server); [ -n "$p" ] && kill $p || true')
         except TFError:
             pass
     if need_binary:
@@ -217,7 +212,7 @@ def spec_server_args(config, draft_path):
     spec = config.get("spec", {})
     return ["--spec-type", "draft-simple",
             "--spec-draft-model", str(draft_path),
-            "--spec-draft-n-max", str(int(spec.get("n_max", 3))),
+            "--spec-draft-n-max", str(int(spec.get("n_max", 2))),
             "--spec-draft-p-min", str(float(spec.get("p_min", 0.0))),
             "-devd", str(spec.get("device", "CUDA0")),
             "-ngld", "99"]
@@ -324,7 +319,7 @@ def _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers
 
 def _healthy(port):
     try:
-        with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
+        with _urlopen_local("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
             if r.status != 200:
                 return False
             body = json.loads(r.read().decode("utf-8"))
@@ -369,7 +364,7 @@ def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None, abort
                           "llama-server exited during load (PID " + str(llama_pid) + " gone).",
                           "read the newest logs/*/llama-server.log tail, fix the cause, then up again.")
         try:
-            with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
+            with _urlopen_local("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
                 if r.status == 200:
                     body = json.loads(r.read().decode("utf-8"))
                     if body.get("status") == "ok":
@@ -395,7 +390,7 @@ def first_token(port, prompt="The capital of France is"):
     payload = json.dumps({"prompt": prompt, "n_predict": 2, "temperature": 0}).encode("utf-8")
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with _urlopen_local(req, timeout=60) as r:
             body = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise TFError("TF-ORCH-009", "first-token probe got HTTP " + str(e.code) + " from the server.",
@@ -769,6 +764,17 @@ def _phone_setup(config, transport_pref="auto"):
             print("agent already running on the phone (PID " +
                   str(status.get("pid")) + ", host " + str(status.get("host")) + ").")
             return _agent_result(status, reused=True)
+        # If an incompatible/stale-build agent still holds our RPC port, stop it
+        # before shell tries to bind (otherwise EADDRINUSE poisons shell_bind).
+        stale_agent = adb.agent_status(config)
+        exp_port = (config.get("ports") or {}).get("rpc_server")
+        if (stale_agent and stale_agent.get("state") == "running"
+                and stale_agent.get("port") in (None, exp_port)):
+            try:
+                adb.agent_stop(config)
+                time.sleep(0.5)
+            except TFError:
+                pass
     if pref == "agent":
         return _start_agent(config, serial)
     if pref == "shell":
@@ -864,8 +870,11 @@ def _wake_lock_on(config):
     if not config.get("phone", {}).get("wake_lock", True):
         return None
     try:
-        prior = adb.shell(config, "settings get global stay_on_while_plugged_in").strip()
-        adb.shell(config, "settings put global stay_on_while_plugged_in 7")
+        prior = adb.shell(
+            config,
+            "p=$(settings get global stay_on_while_plugged_in); "
+            "settings put global stay_on_while_plugged_in 7; echo $p"
+        ).strip()
         return prior if prior and prior != "null" else "0"
     except TFError:
         return None
@@ -931,7 +940,7 @@ def _stack_is_live(state, config):
         return False
     server_port = state.get("server_port", config["ports"]["llama_server"])
     llama_pid = state.get("llama_pid")
-    return bool((llama_pid and pm.pid_alive(llama_pid)) or _healthy(server_port))
+    return bool((llama_pid and pm.is_llama_pid(llama_pid)) or _healthy(server_port))
 
 
 def _do_up(args):
@@ -957,6 +966,7 @@ def _do_up(args):
     mock = adb.MOCK
     cpu_only = bool(getattr(args, "cpu_only", False))
     force_split = bool(getattr(args, "force_split", False))
+    no_phone = bool(getattr(args, "no_phone", False))
     # Idempotent fast path: a healthy stack for the same model is already up.
     # Ignore stale "up" state if llama-server died so recovery works cleanly.
     state = pm.load_state()
@@ -984,7 +994,7 @@ def _do_up(args):
             return {"status": "already_up", "model": model_name, "server_port": server_port,
                     "started": state.get("started"), "url": "http://127.0.0.1:" + str(server_port)}
     old_watchdog_pid = (state or {}).get("watchdog_pid")
-    # Step 1: fit gate (cpu_only reaches the planner now — audit I1).
+    # Step 1: fit gate (cpu_only & no_phone reach the planner).
     run_dir = pm.new_run_dir()
     print("run log: " + str(run_dir))
     t0 = time.time()
@@ -993,10 +1003,13 @@ def _do_up(args):
     transport_pref = (getattr(args, "phone_transport", None)
                       or config.get("phone", {}).get("transport", "auto"))
     try:
-        reserve = float(config.get("spec", {}).get("reserve_vram_gb", 0.6)) if spec_on else 0.0
-        plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"],
-                                    cpu_only=cpu_only, reserve_vram_gb=reserve,
-                                    transport=transport_pref))
+        reserve = float(config.get("spec", {}).get("reserve_vram_gb", 0.0)) if spec_on else 0.0
+        fit_kwargs = {"ctx": config["planner"]["context_length"],
+                      "cpu_only": cpu_only, "reserve_vram_gb": reserve,
+                      "transport": transport_pref}
+        if no_phone:
+            fit_kwargs["no_phone"] = True
+        plan = _plan_dict(fit_model(str(model), **fit_kwargs))
     except TFError:
         raise
     except (ValueError, FileNotFoundError) as e:
@@ -1009,21 +1022,30 @@ def _do_up(args):
     _any_mock = mock or os.environ.get("TETHERFLOW_MOCK") == "2"
     if spec_on and not _any_mock and not any(a.get("compute") == "gpu" for a in plan.get("assignments", [])):
         from planner.gpu_detect import detect_gpu
-        if not detect_gpu().get("gpu_available"):
+        gpu_info = detect_gpu()
+        if not gpu_info.get("gpu_available"):
             raise TFError("TF-SPEC-002",
                           "--spec pins the draft model to an NVIDIA GPU (" +
                           str(config.get("spec", {}).get("device", "CUDA0")) +
                           "), which was not detected on this laptop.",
                           "run without --spec (turn off Guess model).")
+        raise TFError("TF-SPEC-002",
+                      "--spec pins the draft model to the laptop GPU, which has too little free VRAM for GPU layers.",
+                      "close GPU apps or run without --spec.")
     ok, detail = (True, "mock") if _any_mock else model_integrity(model)
     if not ok:
         raise TFError("TF-PLAN-004", "Model file problem: " + detail,
                       "Re-download the exact file; do not rename a partial download.")
+    if spec_on and draft_path and not _any_mock:
+        d_ok, d_detail = model_integrity(draft_path)
+        if not d_ok:
+            raise TFError("TF-SPEC-001", "Draft model file problem: " + d_detail,
+                          "Re-download the draft .gguf; do not rename a partial download.")
     if getattr(args, "dry_run", False):
         if cpu_only:
             ph = 0
             print("dry-run: cpu-only, -ngl 0, all " + str(plan["total_layers"]) + " layers on laptop CPU.")
-        elif plan["fit"] == "fits_laptop" and not getattr(args, "force_split", False):
+        elif no_phone or (plan["fit"] == "fits_laptop" and not force_split):
             ph, gp, cp, ng, sp = execution_split(
                 plan, plan["total_layers"], model, config, force_split=False)
             print("dry-run: laptop-only (fits laptop) GPU " + str(gp) + " + CPU " + str(cp) +
@@ -1035,7 +1057,7 @@ def _do_up(args):
         if spec_on:
             print("dry-run: spec on, draft " + draft_path.name +
                   " pinned to " + str(config.get("spec", {}).get("device", "CUDA0")) +
-                  ", n-max " + str(config.get("spec", {}).get("n_max", 3)) + ".")
+                  ", n-max " + str(config.get("spec", {}).get("n_max", 2)) + ".")
         cal_summary, pred_mb = _dry_run_calibration(
             config, args, model_name, model, plan, cpu_only, ph, plan["total_layers"])
         print("dry-run: nothing started, phone untouched.")
@@ -1066,8 +1088,6 @@ def _do_up(args):
     # laptop runs laptop-only through the TetherFlow interface at
     # native speed; the phone joins only when its RAM is needed.
     # --force-split overrides (demo proof), --no-phone forbids phone.
-    force_split = bool(getattr(args, "force_split", False))
-    no_phone = bool(getattr(args, "no_phone", False))
     if cpu_only:
         mode = "cpu_only"
     elif no_phone or (plan["fit"] == "fits_laptop" and not force_split and not override):
@@ -1083,6 +1103,10 @@ def _do_up(args):
         print("spec: on - draft " + draft_path.name + " guesses on the laptop GPU, "
               "target verifies. Phone proof must stay unchanged.")
     use_phone = not mock and mode == "split"
+    if use_phone:
+        issue = adb.device_issue(config)
+        if issue is not None:
+            raise issue
     _phone_out = {}
     _phone_thread = None
     if use_phone:
@@ -1097,12 +1121,9 @@ def _do_up(args):
     saved_starting = False
     fwd_created = None
     try:
-        # Step 2: phone present. Step 3: temp guard.
+        # Step 2: phone temp guard.
         temp = None
         if use_phone:
-            issue = adb.device_issue(config)
-            if issue is not None:
-                raise issue
             temp = adb.phone_temp_c(config)
             print("phone temp: " + str(temp) + "C [" + _t() + "]")
             if temp > config["phone"]["temp_max_c"]:
@@ -1110,6 +1131,8 @@ def _do_up(args):
                               "let the phone cool down, then retry.")
             if temp > config["phone"]["temp_warn_c"]:
                 print("warn: phone is warm (" + str(temp) + "C), watch the temperature.")
+            elif temp >= 35.0:
+                print("note: phone is " + str(temp) + "C (thermal clock throttling likely; <33C is fastest).")
             wake_prior = _wake_lock_on(config)
         elif mock:
             print("mock mode: phone is fake, laptop-only run.")
@@ -1174,8 +1197,9 @@ def _do_up(args):
                         raise TFError("TF-ORCH-019", "agent does not answer on :" + str(rpc_port) + " after a restart.",
                                       "open the TetherFlow Agent app, check it says running, then down + up.")
                 else:
-                    if rpc_pid and str(rpc_pid).isdigit():
-                        adb.shell(config, "kill " + str(rpc_pid))
+                    pids = " ".join(p for p in str(rpc_pid).split() if p.isdigit())
+                    if pids:
+                        adb.shell(config, "kill " + pids)
                     rpc_pid = adb.start_rpc_server(config)
                     print("rpc-server restarted on the phone (PID " + str(rpc_pid) + ").")
                     if not _rpc_port_answers(rpc_port):
@@ -1208,7 +1232,7 @@ def _do_up(args):
                        "-m", str(model), "-ngl", str(ngl),
                        "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
                        "-c", str(config["planner"]["context_length"]),
-                       "--parallel", "1", "--metrics"]
+                       "--parallel", "1", "--metrics", "--fit", "off"]
         if use_phone:
             server_args += ["--rpc", "127.0.0.1:" + str(rpc_port)]
         server_args += split_arg
@@ -1450,10 +1474,12 @@ def _do_down(args):
         print("warn: could not remove adb forward (" + e.message + "). Continuing cleanup.")
     if state and state.get("wake_prior") is not None:
         _wake_lock_restore(config, state["wake_prior"])
-    for _ in range(10):
+    # Windows WDDM CUDA teardown can take >5s after taskkill /F; wait up to 15s
+    # (exits immediately as soon as both ports are free).
+    for _ in range(60):
         if not pm.port_in_use(server_port) and not pm.port_in_use(rpc_port):
             break
-        time.sleep(0.5)
+        time.sleep(0.25)
     if pm.port_in_use(server_port):
         raise TFError("TF-ORCH-005", "Port " + str(server_port) + " still in use after down.",
                       "Run: python tetherflow.py down --force, then retry.")
@@ -1661,13 +1687,22 @@ def _fit_params_check(config, model_path, plan):
     ngl = sum(int(a.get("layer_count", 0)) for a in plan.get("assignments", [])
               if a.get("compute") == "gpu")
     cache_file = REPO_ROOT / ".tetherflow-fitcache.json"
+    st = model_path.stat() if model_path.exists() else None
+    cache_key = f"{model_path}|{st.st_size}|{st.st_mtime}|{ctx}|{ngl}" if st is not None else ""
+    cache_data = {}
     try:
-        st = model_path.stat()
-        c = json.loads(cache_file.read_text(encoding="utf-8"))
-        if (c.get("model") == str(model_path) and c.get("size") == st.st_size
-                and c.get("mtime") == st.st_mtime and c.get("ctx") == ctx
-                and c.get("ngl") == ngl):
-            return True, "skipped (model unchanged since last OK)", False
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            entries = raw.get("entries")
+            if isinstance(entries, dict):
+                cache_data = entries
+                hit = cache_data.get(cache_key)
+                if isinstance(hit, dict) and "detail" in hit:
+                    return True, hit["detail"], bool(hit.get("warn", False))
+            elif (raw.get("model") == str(model_path) and raw.get("size") == st.st_size
+                    and raw.get("mtime") == st.st_mtime and raw.get("ctx") == ctx
+                    and raw.get("ngl") == ngl):
+                return True, "skipped (model unchanged since last OK)", False
     except Exception:
         pass
     fit_exe = REPO_ROOT / "llama.cpp" / pm.fit_params_exe()
@@ -1697,15 +1732,20 @@ def _fit_params_check(config, model_path, plan):
     if plan_gpu > 0 and abs(tool_gpu - plan_gpu) / plan_gpu > 0.25:
         warns.append("GPU " + str(round(plan_gpu)) + " vs " + str(tool_gpu) + " MiB")
     if warns:
-        return True, "disagrees with planner (" + "; ".join(warns) + ") - planner wins", True
-    try:
-        st = model_path.stat()
-        cache_file.write_text(json.dumps(
-            {"model": str(model_path), "size": st.st_size, "mtime": st.st_mtime,
-             "ctx": ctx, "ngl": ngl}), encoding="utf-8")
-    except Exception:
-        pass
-    return True, "OK (KV " + str(tool_ctx) + " MiB; GPU " + str(tool_gpu) + " MiB)", False
+        detail = "disagrees with planner (" + "; ".join(warns) + ") - planner wins"
+        warn_flag = True
+    else:
+        detail = "OK (KV " + str(tool_ctx) + " MiB; GPU " + str(tool_gpu) + " MiB)"
+        warn_flag = False
+    if cache_key:
+        try:
+            cache_data[cache_key] = {"detail": detail + " (cached)", "warn": warn_flag}
+            # Keep bounded recent entries so alternating models never thrash.
+            trimmed = dict(list(cache_data.items())[-12:])
+            cache_file.write_text(json.dumps({"entries": trimmed}, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return True, detail, warn_flag
 
 
 def do_doctor(args):
@@ -1834,13 +1874,15 @@ def do_doctor(args):
             return True, "could not probe: " + e.message, True
 
     _model_cache = {}
+    _model_lock = threading.Lock()
 
     def _model_and_plan():
-        if "value" not in _model_cache:
-            m = resolve_model(model_arg) if model_arg else first_model()
-            plan = _plan_dict(fit_model(str(m), ctx=config["planner"]["context_length"]))
-            _model_cache["value"] = (m, plan)
-        return _model_cache["value"]
+        with _model_lock:
+            if "value" not in _model_cache:
+                m = resolve_model(model_arg) if model_arg else first_model()
+                plan = _plan_dict(fit_model(str(m), ctx=config["planner"]["context_length"]))
+                _model_cache["value"] = (m, plan)
+            return _model_cache["value"]
 
     def c_model():
         try:
@@ -1924,7 +1966,7 @@ def _bench_one(server_port, prompt, max_tokens):
     draft_n = None
     draft_accepted = None
     try:
-        with urllib.request.urlopen(req, timeout=600) as resp:
+        with _urlopen_local(req, timeout=600) as resp:
             for raw in resp:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
@@ -2001,15 +2043,45 @@ def do_bench(args):
     median = rates[len(rates) // 2] if rates else 0.0
     phone = {}
     try:
+        transport = state.get("phone_transport")
         if state.get("mode") in ("laptop_only", "cpu_only"):
             phone = {}
+        elif transport == "agent":
+            st_ag = adb.agent_status(config)
+            if st_ag:
+                delta = st_ag.get("proof_delta_kb")
+                if not isinstance(delta, int):
+                    vm = st_ag.get("vmrss_kb")
+                    bs = st_ag.get("baseline_kb")
+                    delta = (vm - bs) if (isinstance(vm, int) and isinstance(bs, int)) else 0
+                t_val = st_ag.get("temp_c")
+                if not isinstance(t_val, (int, float)):
+                    t_val = adb.phone_temp_c(config)
+                phone = {"rss_mb": round(max(0, delta) / 1024, 1),
+                         "temp_c": round(float(t_val), 1),
+                         "transport": transport}
         elif adb.device_present(config):
-            # Proof source follows the transport: shell RSS, or the
-            # agent's own proof_delta_kb (same number the gate used).
-            phone = {"rss_mb": round(adb.phone_proof_rss_kb(
-                         config, state.get("phone_transport")) / 1024, 1),
-                     "temp_c": adb.phone_temp_c(config),
-                     "transport": state.get("phone_transport")}
+            # One combined shell call for shell RSS + battery temp (saves 2 adb spawns).
+            raw = adb.shell(config, 'pid=$(pidof rpc-server); '
+                                    '[ -n "$pid" ] && grep VmRSS /proc/$pid/status || echo VmRSS: 0 kB; '
+                                    'dumpsys battery | grep temperature')
+            rss_kb = 0
+            temp_c = None
+            for ln in raw.splitlines():
+                if "VmRSS" in ln:
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        rss_kb = int(parts[1])
+                elif "temperature" in ln:
+                    try:
+                        temp_c = int(ln.split(":", 1)[1].strip()) / 10.0
+                    except (IndexError, ValueError):
+                        pass
+            if temp_c is None:
+                temp_c = adb.phone_temp_c(config)
+            phone = {"rss_mb": round(rss_kb / 1024, 1),
+                     "temp_c": temp_c,
+                     "transport": transport}
     except TFError:
         phone = {}
     record = {"model": state.get("model"), "mode": state.get("mode") or "split",

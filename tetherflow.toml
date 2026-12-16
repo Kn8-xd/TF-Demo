@@ -43,6 +43,10 @@ serial = ""
 # Keep the phone screen on while plugged in during a run (stops the
 # rpc-server idle-death). Prior setting is restored on `down`.
 wake_lock = true
+# Cache phone layer buffers on /data/local/tmp/.tf-rpc-cache (-c + LLAMA_CACHE)
+# when >= 2 GB storage is free. Phone RAM proof (VmRSS) stays unchanged while
+# repeat starts and watchdog recoveries skip ~28s of USB weight re-upload.
+rpc_cache = true
 temp_warn_c = 45
 temp_max_c = 50
 

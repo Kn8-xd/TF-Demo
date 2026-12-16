@@ -33,6 +33,18 @@ import threading
 # ~40 concurrent chats exhaust the backend threadpool and the whole
 # dashboard freezes (audit2 #4).
 _gen_lock = threading.Lock()
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def is_generating():
+    return _gen_lock.locked()
+
+
+def _urlopen_local(url_or_req, timeout=2):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(url_or_req, timeout=timeout)
+    return _DIRECT_OPENER.open(url_or_req, timeout=timeout)
 
 
 def _chat_url():
@@ -49,7 +61,7 @@ def _acquire_gen():
     if not _gen_lock.acquire(blocking=False):
         raise TFError("TF-API-008", "already generating a reply.",
                       "wait for the current reply, or press Stop generation.")
-STREAM_IDLE_TIMEOUT_S = 60  # no token for 60s = server/phone is stuck
+STREAM_IDLE_TIMEOUT_S = 120  # no token for 120s = server/phone is stuck
 
 
 def _messages(message, messages):
@@ -69,7 +81,7 @@ def _stack_model():
                       "POST /api/start, wait for ready, then chat.")
     port = state.get("server_port", 8080)
     try:
-        with urllib.request.urlopen(
+        with _urlopen_local(
                 "http://127.0.0.1:" + str(port) + "/health", timeout=2) as r:
             ok = r.status == 200 and json.loads(
                 r.read().decode("utf-8")).get("status") == "ok"
@@ -118,7 +130,7 @@ def _chat_reply_locked(message, max_tokens, temperature, messages):
     timeout = min(900, 60 + max_tokens)
     t0 = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _urlopen_local(req, timeout=timeout) as r:
             body = json.loads(r.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise _server_error(e)
@@ -141,14 +153,19 @@ def _chat_reply_locked(message, max_tokens, temperature, messages):
 def chat_stream(message=None, max_tokens=256, temperature=0.7, messages=None):
     """Streaming chat. Yields {"token": str} per token, then a final
     {"done": True, "tokens": N, "elapsed_ms": M, "ttft_ms": T}.
-    Raises TFError like chat_reply."""
+    Acquires _gen_lock eagerly BEFORE returning the generator so concurrent
+    requests get HTTP 409 instead of HTTP 200 SSE errors."""
     if not is_mock():
         _acquire_gen()
-    try:
-        yield from _chat_stream_locked(message, max_tokens, temperature, messages)
-    finally:
-        if not is_mock() and _gen_lock.locked():
-            _gen_lock.release()
+
+    def _gen():
+        try:
+            yield from _chat_stream_locked(message, max_tokens, temperature, messages)
+        finally:
+            if not is_mock() and _gen_lock.locked():
+                _gen_lock.release()
+
+    return _gen()
 
 
 def _chat_stream_locked(message, max_tokens, temperature, messages):
@@ -171,8 +188,10 @@ def _chat_stream_locked(message, max_tokens, temperature, messages):
     t0 = time.time()
     tokens = 0
     ttft_ms = None
+    draft_n = None
+    draft_accepted = None
     try:
-        with urllib.request.urlopen(req, timeout=STREAM_IDLE_TIMEOUT_S) as r:
+        with _urlopen_local(req, timeout=STREAM_IDLE_TIMEOUT_S) as r:
             for raw in r:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
@@ -196,10 +215,18 @@ def _chat_stream_locked(message, max_tokens, temperature, messages):
                     tokens += 1
                     yield {"token": tok}
                 usage = obj.get("usage") or {}
-                if usage.get("total_tokens"):
-                    tokens = int(usage["total_tokens"])
+                if usage.get("completion_tokens"):
+                    tokens = int(usage["completion_tokens"])
+                timings = obj.get("timings") or {}
+                if timings.get("draft_n") is not None:
+                    draft_n = int(timings["draft_n"])
+                    draft_accepted = int(timings.get("draft_n_accepted") or 0)
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise _server_error(e)
     elapsed_ms = int((time.time() - t0) * 1000)
-    yield {"done": True, "tokens": tokens, "elapsed_ms": elapsed_ms,
-           "ttft_ms": ttft_ms if ttft_ms is not None else -1}
+    done_ev = {"done": True, "tokens": tokens, "elapsed_ms": elapsed_ms,
+               "ttft_ms": ttft_ms if ttft_ms is not None else -1}
+    if draft_n is not None:
+        done_ev["draft_n"] = draft_n
+        done_ev["draft_n_accepted"] = draft_accepted
+    yield done_ev

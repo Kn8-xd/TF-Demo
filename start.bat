@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-netstat -ano | findstr "127.0.0.1:8000" | findstr "LISTENING" >nul
+netstat -anop TCP | findstr "127.0.0.1:8000" | findstr "LISTENING" >nul
 if not errorlevel 1 (
   echo Something already listens on 127.0.0.1:8000 - probably an old TetherFlow backend.
   echo Opening the dashboard against it. Close that window first if it is stale.
@@ -19,6 +19,6 @@ if not errorlevel 1 (
 )
 echo Starting TetherFlow dashboard at http://127.0.0.1:8000/
 echo Keep this window open. Ctrl+C stops the backend (not the model stack).
-start /b cmd /c "for /l %%i in (1,1,30) do (curl -s http://127.0.0.1:8000/api/health >nul 2>&1 && start http://127.0.0.1:8000/ && exit) & timeout /t 1 >nul"
+start /b cmd /c "for /l %%i in (1,1,40) do ((curl -s http://127.0.0.1:8000/api/health >nul 2>&1 && start "" http://127.0.0.1:8000/ && exit) & ping -n 2 127.0.0.1 >nul)"
 ".venv\Scripts\python.exe" -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 --no-access-log
 pause

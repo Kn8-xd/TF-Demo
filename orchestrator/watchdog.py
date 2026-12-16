@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ALERT_PATH = ROOT / ".tetherflow-watchdog.json"
 LOCK_PATH = ROOT / ".tetherflow-stack.lock"
 SETTLE_SECONDS = 1
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ORIG_URLOPEN = urllib.request.urlopen
 
 
 def _log(msg):
@@ -27,9 +29,15 @@ def _log(msg):
     print("[" + stamp + "] [watchdog] " + msg, flush=True)
 
 
+def _urlopen_local(url_or_req, timeout=3):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(url_or_req, timeout=timeout)
+    return _DIRECT_OPENER.open(url_or_req, timeout=timeout)
+
+
 def _healthy(port):
     try:
-        with urllib.request.urlopen("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
+        with _urlopen_local("http://127.0.0.1:" + str(port) + "/health", timeout=3) as r:
             if r.status != 200:
                 return False
             body = json.loads(r.read().decode("utf-8"))
@@ -111,7 +119,10 @@ def _update_state_fields(expected_run_dir, fields):
 
 
 def _agent_ok(config, rpc_port, last_agent_seq):
-    """(ok, new_last_seq) for companion agent transport."""
+    """(ok, new_last_seq) for companion agent transport.
+    When clock skew exceeds max_age_ms on the very first poll (last_agent_seq is
+    None), seed last_agent_seq once and wait for the next heartbeat tick instead
+    of false-triggering full-stack recovery 2s after `up`."""
     status = adb.agent_status(config)
     seq = status.get("heartbeat_seq") if status else None
     seq_ok = isinstance(seq, int) and last_agent_seq is not None and seq > last_agent_seq
@@ -122,6 +133,8 @@ def _agent_ok(config, rpc_port, last_agent_seq):
         return False, new_seq
     if adb.agent_status_fresh(status, max_age_ms=10000) or seq_ok:
         return True, new_seq
+    if last_agent_seq is None and isinstance(seq, int):
+        return True, seq
     return False, new_seq
 
 

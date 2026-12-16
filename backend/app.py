@@ -12,6 +12,7 @@ import argparse
 import json
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Literal
@@ -129,21 +130,26 @@ async def _unexpected(request: Request, exc: Exception):
 
 
 _config_cache = {"mtime": None, "value": None}
+_config_lock = threading.Lock()
 
 
 def _config():
     # Re-parsing+validating toml per call (per model in a loop) was
     # pure waste; cache by mtime (audit2).
-    try:
-        mtime = CONFIG_PATH.stat().st_mtime
-    except OSError:
-        mtime = None
-    if _config_cache["value"] is not None and _config_cache["mtime"] == mtime:
-        return _config_cache["value"]
-    value = load_config(str(CONFIG_PATH))
-    _config_cache["mtime"] = mtime
-    _config_cache["value"] = value
-    return value
+    with _config_lock:
+        try:
+            mtime = CONFIG_PATH.stat().st_mtime
+        except OSError:
+            mtime = None
+        if _config_cache["value"] is not None and _config_cache["mtime"] == mtime:
+            return _config_cache["value"]
+        try:
+            value = load_config(str(CONFIG_PATH))
+        except (ValueError, FileNotFoundError) as e:
+            raise _plain_to_tferror(e)
+        _config_cache["mtime"] = mtime
+        _config_cache["value"] = value
+        return value
 
 
 def _default_ctx():
@@ -158,6 +164,8 @@ def _tf_error_response(e):
     code = e.code or "TF-API-000"
     if code in ("TF-API-001", "TF-API-005"):
         status = 503
+    elif code in ("TF-API-002", "TF-API-008", "TF-ORCH-015", "TF-ORCH-017"):
+        status = 409
     elif code == "TF-PLAN-001":
         status = 404
     elif code in ("TF-PLAN-003", "TF-CONFIG-004"):
@@ -237,31 +245,37 @@ def _fit_plan(model_name, ctx):
 # (~2.2s) must not re-run on every poll (audit speed table).
 _caches = {}
 _cache_locks = {}
-_cache_locks_guard = __import__("threading").Lock()
+_cache_locks_guard = threading.Lock()
+_cache_gen = 0
 
 
 def _cached(key, ttl, fn):
     # Single-flight per key: at TTL expiry N tabs used to each run
-    # doctor/fit/devices concurrently (audit2). TTLs are >= the
-    # dashboard poll intervals so caches actually cache.
+    # doctor/fit/devices concurrently (audit2). Generation counter prevents
+    # an in-flight refresh from repopulating caches after _clear_caches().
     now = time.time()
     hit = _caches.get(key)
     if hit and (now - hit[0]) < ttl:
         return hit[1]
     with _cache_locks_guard:
-        lock = _cache_locks.setdefault(key, __import__("threading").Lock())
+        lock = _cache_locks.setdefault(key, threading.Lock())
     with lock:
+        gen_before = _cache_gen
         now = time.time()
         hit = _caches.get(key)
         if hit and (now - hit[0]) < ttl:
             return hit[1]
         value = fn()
-        _caches[key] = (now, value)
+        if gen_before == _cache_gen:
+            _caches[key] = (time.time(), value)
         return value
 
 
 def _clear_caches():
-    _caches.clear()
+    global _cache_gen
+    with _cache_locks_guard:
+        _cache_gen += 1
+        _caches.clear()
     _status_cache["value"] = None
     _status_cache["fetched_at"] = 0.0
 
@@ -274,27 +288,46 @@ def health():
 
 STATUS_CACHE_TTL_S = 2.0
 _status_cache = {"value": None, "fetched_at": 0.0}
+_status_lock = threading.Lock()
 
 
 @app.get("/api/status")
 def api_status():
     now = time.time()
     job = jobs.get_job()
+    job_starting = bool(job and job.get("status") == "starting")
     cached = _status_cache["value"]
-    # Never serve a cached "starting" snapshot once the job transitioned
-    # (or at all — starting state is just a tiny local file read).
+    # Never serve cached starting/down while a start job is running or just transitioned.
     stale_starting = (cached is not None and cached.get("status") == "starting")
-    if cached is not None and not stale_starting and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S:
+    stale_down_during_start = (job_starting and cached is not None and cached.get("status") == "down")
+    if (cached is not None and not stale_starting and not stale_down_during_start
+            and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S):
         st = dict(cached)
-    else:
-        try:
-            st = call_quiet(do_status, None)
-        except TFError as e:
-            status, body = _tf_error_response(e)
-            return JSONResponse(status_code=status, content=body)
-        if st.get("status") != "starting":
-            _status_cache["value"] = dict(st)
-            _status_cache["fetched_at"] = now
+        st["job"] = job
+        return st
+    # During active token generation, avoid spawning adb subprocesses over the
+    # USB link carrying RPC activations; reuse cached phone status fields.
+    if chat.is_generating() and cached and cached.get("status") == "up":
+        st = dict(cached)
+        st["job"] = job
+        return st
+    with _status_lock:
+        now = time.time()
+        cached = _status_cache["value"]
+        stale_starting = (cached is not None and cached.get("status") == "starting")
+        stale_down_during_start = (job_starting and cached is not None and cached.get("status") == "down")
+        if (cached is not None and not stale_starting and not stale_down_during_start
+                and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S):
+            st = dict(cached)
+        else:
+            try:
+                st = call_quiet(do_status, None)
+            except TFError as e:
+                status, body = _tf_error_response(e)
+                return JSONResponse(status_code=status, content=body)
+            if st.get("status") != "starting" and not (job_starting and st.get("status") == "down"):
+                _status_cache["value"] = dict(st)
+                _status_cache["fetched_at"] = time.time()
     st["job"] = job
     return st
 
@@ -347,7 +380,8 @@ def api_fit(model: str = "3B", ctx: int | None = None):
 @app.post("/api/start", status_code=202)
 def api_start(req: StartRequest):
     job, err = jobs.start_job(req.model, req.cpu_only, req.tensor_split,
-                              force_split=req.force_split, spec=req.spec)
+                              force_split=req.force_split, spec=req.spec,
+                              on_done=_clear_caches)
     if err:
         return JSONResponse(status_code=409, content=err)
     _clear_caches()
@@ -427,11 +461,16 @@ def api_chat_stream(req: ChatRequest):
     if guard:
         return guard
     messages = [m.model_dump() for m in req.messages] if req.messages else None
+    try:
+        stream_it = chat.chat_stream(req.message, req.max_tokens,
+                                     req.temperature, messages=messages)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
 
     def _sse():
         try:
-            for event in chat.chat_stream(req.message, req.max_tokens,
-                                          req.temperature, messages=messages):
+            for event in stream_it:
                 yield "data: " + json.dumps(event) + "\n\n"
         except TFError as e:
             _status, body = _tf_error_response(e)
@@ -440,6 +479,11 @@ def api_chat_stream(req: ChatRequest):
             yield "data: " + json.dumps({"error": {
                 "error": "TF-API-000", "message": "unexpected: " + str(e),
                 "fix": "paste the server log when reporting this."}}) + "\n\n"
+        finally:
+            try:
+                stream_it.close()
+            except Exception:
+                pass
 
     return StreamingResponse(_sse(), media_type="text/event-stream")
 
@@ -477,7 +521,7 @@ def api_models():
                      "size_gb": round(f.stat().st_size / 1024 ** 3, 2),
                      "size_bytes": f.stat().st_size}
             try:
-                plan = _cached(("fit", f.name, _default_ctx()), 60.0,
+                plan = _cached(("fit", f.name, _default_ctx()), 25.0,
                                lambda f=f: _fit_plan(f.name, _default_ctx()))
                 entry["fit"] = plan["fit"]
                 entry["reason"] = plan["reason"]

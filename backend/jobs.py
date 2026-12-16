@@ -34,7 +34,7 @@ def get_job():
         return dict(_job) if _job else None
 
 
-def _run_up(job_id, model, cpu_only, tensor_split, started_at, force_split=False, spec=False):
+def _run_up(job_id, model, cpu_only, tensor_split, started_at, force_split=False, spec=False, on_done=None):
     """Thread target: run do_up, record ready (with proof) or failed (TFError)."""
     global _job
     try:
@@ -59,9 +59,15 @@ def _run_up(job_id, model, cpu_only, tensor_split, started_at, force_split=False
                     "started_at": started_at, "result": None,
                     "error": {"error": "TF-API-000", "message": "unexpected: " + str(e),
                               "fix": "paste the server log when reporting this."}}
+    finally:
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
 
 
-def start_job(model, cpu_only=False, tensor_split=None, force_split=False, spec=False):
+def start_job(model, cpu_only=False, tensor_split=None, force_split=False, spec=False, on_done=None):
     """Start a background up. Returns (job_dict, None) on success, or
     (None, error_dict) with a 409 reason if a start is already running or the
     stack is already up. The caller maps error_dict to the HTTP response."""
@@ -82,19 +88,20 @@ def start_job(model, cpu_only=False, tensor_split=None, force_split=False, spec=
                           "job_id": _job["job_id"]}
         prev_job = _job
         _job = job
-    # Already up? (do_status prints, so suppress it; it does not raise.)
+    # Already up or starting? (do_status prints, so suppress it; it does not raise.)
     try:
         st = call_quiet(do_status, None)
     except Exception:
         st = {"status": "down"}
-    if st.get("status") == "up":
+    if st.get("status") in ("up", "starting"):
         # Roll the claim back so a later start is not blocked by a job
         # that never actually started.
         with _lock:
             if _job is job:
                 _job = prev_job
-        return None, {"error": "TF-API-002", "message": "stack is already up",
-                      "fix": "press Stop first, or use the running stack."}
-    t = threading.Thread(target=_run_up, args=(job_id, model, cpu_only, tensor_split, started_at, force_split, spec), daemon=True)
+        msg = "a start is already in progress" if st.get("status") == "starting" else "stack is already up"
+        return None, {"error": "TF-API-002", "message": msg,
+                      "fix": "press Stop first, or wait for the active stack."}
+    t = threading.Thread(target=_run_up, args=(job_id, model, cpu_only, tensor_split, started_at, force_split, spec, on_done), daemon=True)
     t.start()
     return dict(job), None

@@ -130,6 +130,16 @@ def pid_alive(pid):
         return False
 
 
+def is_llama_pid(pid):
+    """True only when `pid` is alive and (on Windows) is llama-server.exe."""
+    if not pid_alive(pid):
+        return False
+    if sys.platform.startswith("win"):
+        image = _process_image_name(pid)
+        return image is not None and image.lower() == llama_server_exe().lower()
+    return True
+
+
 def stop_pid_tree(pid):
     """Stop our llama-server tree. On Windows the PID is only killed when
     it is still llama-server.exe, so a reused PID can never kill an

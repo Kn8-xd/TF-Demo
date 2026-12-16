@@ -2,17 +2,22 @@
 Cached 2s (audit speed): fit polling used to spawn nvidia-smi on
 every call; free VRAM moves slowly, name/total do not move at all."""
 import subprocess
+import threading
 import time
 
 _cache = {"at": 0.0, "value": None}
+_cache_lock = threading.Lock()
+
 
 def detect_gpu():
-    now = time.time()
-    if _cache["value"] is not None and (now - _cache["at"]) < 2.0:
-        return dict(_cache["value"])
+    with _cache_lock:
+        now = time.time()
+        if _cache["value"] is not None and (now - _cache["at"]) < 2.0:
+            return dict(_cache["value"])
     value = _detect_gpu_uncached()
-    _cache["at"] = now
-    _cache["value"] = value
+    with _cache_lock:
+        _cache["at"] = time.time()
+        _cache["value"] = value
     return dict(value)
 
 def _detect_gpu_uncached():

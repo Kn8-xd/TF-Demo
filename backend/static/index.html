@@ -1303,7 +1303,7 @@
       }
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let buf = "", tokens = 0, elapsed = 0, firstAt = null;
+      let buf = "", tokens = 0, elapsed = 0, firstAt = null, draftAcc = null, draftTot = null;
       const sentAt = Date.now();
       while (true){
         const chunk = await reader.read();
@@ -1330,7 +1330,10 @@
               $("pLast").textContent = body.textContent;
               chatLog.scrollTop = chatLog.scrollHeight;
             }
-            if (ev.done){ tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0; }
+            if (ev.done){
+              tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0;
+              if (ev.draft_n != null){ draftAcc = ev.draft_n_accepted || 0; draftTot = ev.draft_n; }
+            }
           }
         }
       }
@@ -1340,8 +1343,9 @@
         const meta = document.createElement("div");
         meta.className = "meta";
         const ttft = firstAt ? " · first token " + ((firstAt - sentAt) / 1000).toFixed(1) + "s" : "";
+        const draftTxt = (draftTot > 0) ? " · " + draftAcc + "/" + draftTot + " draft" : "";
         meta.textContent = tokens + " tokens · " + (elapsed / 1000).toFixed(1) + "s" + ttft +
-          " · creativity " + Number(tempRange.value).toFixed(2);
+          draftTxt + " · creativity " + Number(tempRange.value).toFixed(2);
         body.appendChild(meta);
         chatLog.scrollTop = chatLog.scrollHeight;
       }
@@ -1638,13 +1642,12 @@
   setInterval(() => { if (!document.hidden) guarded("status", refreshStatus)(); }, 1500);
   setInterval(() => { if (document.hidden) guarded("status", refreshStatus)(); }, 10000);
   setInterval(() => { if (!document.hidden) guarded("metrics", refreshMetrics)(); }, 1000);
-  setInterval(() => { if (!document.hidden) guarded("devices", refreshDevices)(); }, 4000);
+  setInterval(() => { if (!document.hidden && !generating) guarded("devices", refreshDevices)(); }, 4000);
   // Doctor/fit are pre-start checks: stop polling them while the stack
-  // is up so they never compete with inference (audit). Model change
-  // and the tool buttons still refresh on demand.
-  setInterval(() => { if (currentStatus !== "up" && !generating) guarded("doctor", refreshDoctor)(); }, 20000);
-  setInterval(() => { if (currentStatus !== "up" && !generating) guarded("fit", refreshFit)(); }, 20000);
-  setInterval(() => { if (currentStatus !== "up") refreshModelList(); }, 30000);
+  // is up, generating, or tab is hidden so they never compete with inference.
+  setInterval(() => { if (!document.hidden && currentStatus !== "up" && !generating) guarded("doctor", refreshDoctor)(); }, 20000);
+  setInterval(() => { if (!document.hidden && currentStatus !== "up" && !generating) guarded("fit", refreshFit)(); }, 20000);
+  setInterval(() => { if (!document.hidden && currentStatus !== "up" && !generating) guarded("models", refreshModelList)(); }, 30000);
 
   /* ============================================================
      Effect modules (React Bits-inspired, vanilla, offline-safe).

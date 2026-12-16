@@ -9,6 +9,7 @@ re-read MemAvailable (1 call). The serial key is mandatory: a phone swap
 must never reuse another phone's fields.
 """
 import json
+import os
 import subprocess, time, platform
 from pathlib import Path
 import psutil
@@ -51,8 +52,8 @@ def _pinned_serial(cfg=None):
     return str((cfg or {}).get("phone", {}).get("serial", "") or "").strip()
 
 
-def _adb_shell(adb, *args, serial=""):
-    serial = (serial or _pinned_serial()).strip()
+def _adb_shell(adb, *args, serial="", cfg=None):
+    serial = (serial or _pinned_serial(cfg)).strip()
     cmd = [str(adb)] + (["-s", serial] if serial else []) + ["shell", *args]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     if r.returncode != 0:
@@ -74,7 +75,10 @@ def _load_phone_cache():
 
 def _save_phone_cache(cache):
     try:
-        _cache_path().write_text(json.dumps(cache), encoding="utf-8")
+        p = _cache_path()
+        tmp = p.with_name(p.name + "." + str(os.getpid()) + ".tmp")
+        tmp.write_text(json.dumps(cache), encoding="utf-8")
+        os.replace(tmp, p)
     except Exception:
         pass
 

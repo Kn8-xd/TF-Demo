@@ -94,10 +94,11 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0, 
         gpu_layers = _layers_for_budget(gbs, 0, max(0.0, usable_vram - overhead))
         gpu_layers = min(total_layers, gpu_layers)
     remaining = total_layers - gpu_layers
-    # RAM only holds CPU layers + KV; GPU weights live in VRAM. The old
-    # total_est test double-counted them and pushed normal 14B runs
-    # into fits_split with 0 phone layers (audit2 C4).
-    cpu_ram_need = (_range_gb(gbs, gpu_layers, total_layers - 1) if remaining else 0.0) + ctx_gb
+    # RAM only holds CPU layers + KV; GPU weights live in VRAM. When no layers
+    # fit on GPU, non-layer overhead tensors (embed/output head) also live in
+    # laptop RAM — omitting them underestimates 8GB no-GPU laptops by up to 1GB.
+    cpu_overhead = overhead if gpu_layers == 0 else 0.0
+    cpu_ram_need = (_range_gb(gbs, gpu_layers, total_layers - 1) if remaining else 0.0) + cpu_overhead + ctx_gb
     if cpu_ram_need <= laptop_usable or (gpu_layers == total_layers):
         fit = "fits_laptop"
         if gpu_layers == total_layers:
@@ -142,11 +143,11 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0, 
     laptop_layers = remaining
     if phone is not None:
         while (laptop_layers > 0 and phone_layers < max_phone_layers
-               and _range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1) + ctx_gb > laptop_usable):
+               and _range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1) + cpu_overhead + ctx_gb > laptop_usable):
             phone_layers += 1
             laptop_layers -= 1
     gpu_gb = round(_range_gb(gbs, 0, gpu_layers-1) + overhead, 2) if gpu_layers > 0 else 0.0
-    cpu_gb = round(_range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1), 2) if laptop_layers > 0 else 0.0
+    cpu_gb = round(_range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1) + cpu_overhead, 2) if laptop_layers > 0 else 0.0
     raw_phone_gb = _range_gb(gbs, gpu_layers + laptop_layers, total_layers-1) if phone_layers > 0 else 0.0
     phone_gb = _scale_phone_gb(raw_phone_gb, phone_factor) if phone_layers > 0 else 0.0
     adj_total = round(total_est + (phone_gb - raw_phone_gb), 3) if (phone_layers > 0 and phone_factor != 1.0) else total_est
@@ -178,7 +179,8 @@ def _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gb
         out.append(SplitAssignment(device="laptop", device_id="laptop", layer_start=start, layer_end=start+gpu_layers-1, layer_count=gpu_layers, est_ram_gb=round(_range_gb(gbs, start, start+gpu_layers-1) + overhead, 2), compute="gpu"))
         start += gpu_layers
     if laptop_layers > 0:
-        out.append(SplitAssignment(device="laptop", device_id="laptop", layer_start=start, layer_end=start+laptop_layers-1, layer_count=laptop_layers, est_ram_gb=round(_range_gb(gbs, start, start+laptop_layers-1), 2), compute="cpu"))
+        cpu_extra = overhead if gpu_layers == 0 else 0.0
+        out.append(SplitAssignment(device="laptop", device_id="laptop", layer_start=start, layer_end=start+laptop_layers-1, layer_count=laptop_layers, est_ram_gb=round(_range_gb(gbs, start, start+laptop_layers-1) + cpu_extra, 2), compute="cpu"))
         start += laptop_layers
     if phone_layers > 0 and phone is not None:
         ph_ram = _scale_phone_gb(_range_gb(gbs, start, start+phone_layers-1), phone_factor)

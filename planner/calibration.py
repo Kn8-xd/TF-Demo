@@ -6,12 +6,13 @@ for that exact (model, transport). Shell VmRSS and agent proof_delta_kb never mi
 """
 import json
 import math
+import os
 import statistics
 import time
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-calibration.json"
-PHONE_CACHE_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-phonecache.json"
+PHONE_CACHE_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-phone-cache.json"
 MIN_RUNS = 3
 FACTOR_MIN = 0.9
 FACTOR_MAX = 1.15
@@ -80,7 +81,7 @@ def _entries_for(data, model_name, transport):
 def resolve_transport(config, serial=None, pref=None, phone_cache_path=None):
     """Resolve effective phone transport ('shell' or 'agent') without side effects.
     Matches auto precedence: explicit pref/config wins, else blocked shell in
-    .tetherflow-phonecache.json picks 'agent', else 'shell'."""
+    .tetherflow-phone-cache.json picks 'agent', else 'shell'."""
     p = (pref or (config.get("phone", {}) if isinstance(config, dict) else {}).get("transport") or "auto").lower()
     if p in TRANSPORTS:
         return p
@@ -162,7 +163,9 @@ def record_run(model_name, transport, phone_layers, predicted_mb, actual_mb, pat
                 if other:
                     cleaned_model[t] = other[-MAX_ENTRIES:]
         data[str(model_name)] = cleaned_model
-        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp = p.with_name(p.name + "." + str(os.getpid()) + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
         return True
     except Exception:
         return False
