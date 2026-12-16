@@ -43,9 +43,16 @@ def probe_laptop(config=None):
         warnings=warnings,
     )
 
-def _adb_shell(adb, *args):
+def _pinned_serial(cfg=None):
     import os
-    serial = os.environ.get("TETHERFLOW_SERIAL", "").strip()
+    env_s = os.environ.get("TETHERFLOW_SERIAL", "").strip()
+    if env_s:
+        return env_s
+    return str((cfg or {}).get("phone", {}).get("serial", "") or "").strip()
+
+
+def _adb_shell(adb, *args, serial=""):
+    serial = (serial or _pinned_serial()).strip()
     cmd = [str(adb)] + (["-s", serial] if serial else []) + ["shell", *args]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     if r.returncode != 0:
@@ -113,14 +120,14 @@ def _parse_battery(lines):
     return temp, pct, charging
 
 
-def _probe_phone_combined(adb):
+def _probe_phone_combined(adb, serial=""):
     """One adb shell call returning every phone field at once."""
     cmd = ("grep -E 'MemTotal|MemAvailable' /proc/meminfo; echo __TF_MODEL__; "
            "getprop ro.product.model; echo __TF_ANDROID__; "
            "getprop ro.build.version.release; echo __TF_CORES__; "
            "nproc; echo __TF_HW__; getprop ro.hardware; echo __TF_BATT__; "
            "dumpsys battery | grep -E 'temperature:|level:|status:'")
-    out = _adb_shell(adb, cmd)
+    out = _adb_shell(adb, cmd, serial=serial)
     lines = out.splitlines()
     # meminfo lines come before the first marker.
     try:
@@ -146,11 +153,12 @@ def _probe_phone_combined(adb):
         "temperature_c": temp, "battery_pct": pct, "charging": charging,
     }
 
-def _probe_memavail(adb):
+def _probe_memavail(adb, serial=""):
     """MemAvailable (kB) + battery, one call. Used on cache hits so the
     dashboard temp/battery are live, not dashes (Batch F)."""
     out = _adb_shell(adb, "grep MemAvailable /proc/meminfo; echo __TF_BATT__; "
-                          "dumpsys battery | grep -E 'temperature:|level:|status:'")
+                          "dumpsys battery | grep -E 'temperature:|level:|status:'",
+                     serial=serial)
     lines = out.splitlines()
     mem_end = lines.index("__TF_BATT__") if "__TF_BATT__" in lines else len(lines)
     _, avail_kb = _parse_meminfo_lines(lines[:mem_end])
@@ -183,17 +191,18 @@ def probe_phone(config=None):
     adb = get_adb_path(cfg)
     head = float(cfg["devices"]["phone_headroom_gb"])
     min_free = float(cfg["devices"].get("min_phone_free_gb", 3.0))
-    # Fast path (audit speed): one cached serial -> probe it directly,
-    # skipping the `adb devices` spawn. Any failure falls through to
-    # the full discovery below (which produces the proper error).
+    pinned = _pinned_serial(cfg)
+    # Fast path (audit speed): probe the cached serial with `-s serial` so
+    # swapping phones fails fast and falls through to discovery instead of
+    # attributing the new phone's RAM to the old phone's cached metadata.
     cache0 = _load_phone_cache()
-    if isinstance(cache0, dict) and len(cache0) == 1:
-        serial0 = next(iter(cache0))
-        entry0 = cache0.get(serial0)
-        if isinstance(entry0, dict) and entry0.get("model") and entry0.get("total_kb"):
+    if isinstance(cache0, dict):
+        fast_serial = pinned if pinned in cache0 else (next(iter(cache0)) if not pinned and len(cache0) == 1 else None)
+        entry0 = cache0.get(fast_serial) if fast_serial else None
+        if fast_serial and isinstance(entry0, dict) and entry0.get("model") and entry0.get("total_kb"):
             try:
-                avail_kb, temp, pct, charging = _probe_memavail(adb)
-                return _phone_status(serial0, entry0, avail_kb, head, min_free,
+                avail_kb, temp, pct, charging = _probe_memavail(adb, serial=fast_serial)
+                return _phone_status(fast_serial, entry0, avail_kb, head, min_free,
                                      temp, pct, charging)
             except Exception:
                 pass
@@ -201,57 +210,46 @@ def probe_phone(config=None):
         r = subprocess.run([str(adb), "devices"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     except FileNotFoundError:
         raise RuntimeError("TF-ADB-001: adb not found. Check platform-tools/adb.exe exists. Re-extract platform-tools.")
-    if "\tunauthorized" in r.stdout:
-        raise RuntimeError("TF-ADB-001: Phone is unauthorized. Unlock it and tap Allow on the USB debugging prompt, then retry.")
-    lines = [l for l in r.stdout.splitlines() if "\tdevice" in l]
-    if not lines:
-        raise RuntimeError("TF-ADB-001: No device found. Check cable, USB Debugging ON, tap Allow on phone. Run: .\\platform-tools\\adb.exe devices")
-    serial = lines[0].split("\t")[0].strip()
+    raw_lines = [l.strip() for l in r.stdout.splitlines()[1:] if l.strip()]
+    attached = {}
+    for l in raw_lines:
+        parts = l.split()
+        if len(parts) >= 2:
+            attached[parts[0]] = parts[1]
+    if pinned:
+        state = attached.get(pinned)
+        if state == "unauthorized":
+            raise RuntimeError("TF-ADB-001: Phone is unauthorized. Unlock it and tap Allow on the USB debugging prompt, then retry.")
+        if state != "device":
+            raise RuntimeError(f"TF-ADB-001: Pinned phone {pinned} not connected (status: {state or 'missing'}). Check cable or [phone] serial.")
+        serial = pinned
+    else:
+        if any(st == "unauthorized" for st in attached.values()) and "device" not in attached.values():
+            raise RuntimeError("TF-ADB-001: Phone is unauthorized. Unlock it and tap Allow on the USB debugging prompt, then retry.")
+        ready = [s for s, st in attached.items() if st == "device"]
+        if not ready:
+            raise RuntimeError("TF-ADB-001: No device found. Check cable, USB Debugging ON, tap Allow on phone. Run: .\\platform-tools\\adb.exe devices")
+        serial = ready[0]
     # P0-2: static fields are cached per serial. On a hit, only MemAvailable
     # is re-probed (free RAM changes; the rest does not).
     cache = _load_phone_cache()
     entry = cache.get(serial) if isinstance(cache, dict) else None
-    temp = pct = charging = None
     if isinstance(entry, dict) and entry.get("model") and entry.get("total_kb"):
-        avail_kb, temp, pct, charging = _probe_memavail(adb)
-        total_kb = int(entry["total_kb"])
-        model = entry["model"]
-        android_ver = entry.get("android_ver", "")
-        cores = int(entry.get("cores", 1) or 1)
-        cpu = entry.get("cpu", "unknown")
-    else:
-        # P0-1: one combined call for every field.
-        fields = _probe_phone_combined(adb)
-        total_kb = fields["total_kb"]
-        avail_kb = fields["avail_kb"]
-        model = fields["model"]
-        android_ver = fields["android_ver"]
-        cores = fields["cores"]
-        cpu = fields["cpu"]
-        temp, pct, charging = fields["temperature_c"], fields["battery_pct"], fields["charging"]
-        try:
-            cache[serial] = {
-                "model": model, "android_ver": android_ver,
-                "cores": cores, "cpu": cpu, "total_kb": total_kb,
-            }
-            _save_phone_cache(cache)
-        except Exception:
-            pass
-    total = round(total_kb / 1024**2, 2)
-    free = round(avail_kb / 1024**2, 2)
-    usable = round(max(0.0, free - head), 2)
-    warnings = []
-    if free < min_free:
-        warnings.append(f"Phone free RAM low ({free}GB < min {min_free}GB) - close phone apps before running")
-    os_name = f"Android {android_ver}".strip() if android_ver else "Android"
-    return DeviceStatus(
-        device_id=serial, type="phone", model=model, os=os_name,
-        total_ram_gb=total, free_ram_gb=free, usable_ram_gb=usable,
-        cpu=cpu, cpu_cores=cores,
-        temperature_c=temp, battery_pct=pct, charging=charging,
-        connection="connected", transport="adb", last_seen_unix=int(time.time()),
-        warnings=warnings,
-    )
+        avail_kb, temp, pct, charging = _probe_memavail(adb, serial=serial)
+        return _phone_status(serial, entry, avail_kb, head, min_free, temp, pct, charging)
+    # P0-1: one combined call for every field.
+    fields = _probe_phone_combined(adb, serial=serial)
+    entry = {
+        "model": fields["model"], "android_ver": fields["android_ver"],
+        "cores": fields["cores"], "cpu": fields["cpu"], "total_kb": fields["total_kb"],
+    }
+    try:
+        cache[serial] = entry
+        _save_phone_cache(cache)
+    except Exception:
+        pass
+    return _phone_status(serial, entry, fields["avail_kb"], head, min_free,
+                         fields["temperature_c"], fields["battery_pct"], fields["charging"])
 
 if __name__ == "__main__":
     import json

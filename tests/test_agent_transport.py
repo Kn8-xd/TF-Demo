@@ -294,4 +294,60 @@ result = cli._phone_setup(CONFIG, "agent")
 assert result["phone_transport"] == "agent" and "shell_start" not in calls
 ok("selection: forced agent")
 
+# 8. Crash recovery: stale "starting" -> failed; stale "up" allows model switch.
+import argparse  # noqa: E402
+from orchestrator import model_registry, process_manager as pm  # noqa: E402
+_orig_state_file = pm.STATE_FILE
+_orig_reg_file = model_registry.REGISTRY_FILE
+try:
+    pm.STATE_FILE = tmp / "state.json"
+    pm.save_state({"status": "starting", "model": "14B", "llama_pid": 999999, "server_port": 18999})
+    st = cli.do_status(None)
+    assert st["status"] == "failed" and "stale starting" in st["reason"], st
+    pm.save_state({"status": "up", "model": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+                   "llama_pid": 999999, "server_port": 18999, "spec": False})
+    res = cli._do_up(argparse.Namespace(model="3B", cpu_only=False, force_split=False,
+                                        no_phone=False, dry_run=False, tensor_split=None, spec=False))
+    assert res["status"] == "ready", res
+    model_registry.REGISTRY_FILE = tmp / "dirs.json"
+    dpath = tmp / "SampleModels"
+    dpath.mkdir()
+    model_registry.add_dir(str(dpath))
+    model_registry.remove_dir(str(dpath).lower())
+    assert model_registry.load_dirs() == []
+finally:
+    pm.STATE_FILE = _orig_state_file
+    model_registry.REGISTRY_FILE = _orig_reg_file
+ok("stale state recovery + registry case-safe remove")
+
+# 9. Batch 3: shell_bind_probe uses config port (18080, not 50053);
+# _wait_agent_running ignores wrong-port status; device_issue names
+# unauthorized / multi-device; _reusable_agent checks ggml_build.
+_orig_shell = adb.shell
+_orig_run_adb = adb.run_adb
+try:
+    seen_cmd = []
+    adb.shell = lambda cfg, cmd, timeout=15: (seen_cmd.append(cmd) or "probe:124")
+    assert adb.shell_bind_probe({"ports": {"rpc_server": 18080}}) is True
+    assert "-p 18080" in seen_cmd[-1], seen_cmd[-1]
+    adb.run_adb = lambda cfg, args, timeout=15: "List of devices attached\nAAA\tunauthorized\n"
+    err = adb.device_issue({"phone": {"serial": ""}})
+    assert err is not None and err.code == "TF-ADB-001" and "unauthorized" in err.message.lower()
+    adb.run_adb = lambda cfg, args, timeout=15: "List of devices attached\nAAA\tdevice\nBBB\tdevice\n"
+    err2 = adb.device_issue({"phone": {"serial": ""}})
+    assert err2 is not None and "Multiple phones" in err2.message
+finally:
+    adb.shell = _orig_shell
+    adb.run_adb = _orig_run_adb
+
+_orig_as = adb.agent_status
+try:
+    adb.agent_status = lambda cfg: running_status(port=50052)
+    assert cli._wait_agent_running({"ports": {"rpc_server": 18080}}, 0.1) is None
+    adb.agent_status = lambda cfg: running_status(port=18080, ggml_build="b9999")
+    assert cli._reusable_agent({"ports": {"rpc_server": 18080}}) is None
+finally:
+    adb.agent_status = _orig_as
+ok("18080 bind probe + agent port/build check + device_issue")
+
 print("test_agent_transport: ALL " + str(checks) + " PASS")

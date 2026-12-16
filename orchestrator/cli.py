@@ -63,11 +63,16 @@ def resolve_model(name):
 
 
 def first_model():
-    """First .gguf anywhere registered (doctor uses this)."""
+    """First target .gguf anywhere registered (doctor uses this).
+    Skips the speculative draft model when larger target models exist so
+    `doctor` without --model verifies a real inference model."""
     from orchestrator import model_registry
-    matches = model_registry.all_model_files(_config())
+    cfg = _config()
+    matches = model_registry.all_model_files(cfg)
     if matches:
-        return matches[0]
+        draft = cfg.get("spec", {}).get("draft_model", "")
+        non_draft = [m for m in matches if m.name.lower() != draft.lower()]
+        return non_draft[0] if non_draft else matches[0]
     raise TFError("TF-PLAN-001", "no .gguf model in models/ or registered folders.",
                   "add a folder: python tetherflow.py models --add <folder>")
 
@@ -499,15 +504,17 @@ def _agent_alive(status, first_seq):
 
 
 def _wait_agent_running(config, timeout_s):
-    """Poll agent status every 0.5s until state=running AND alive (see
-    _agent_alive). Returns the status dict, or None on timeout. The
-    last status seen is stashed on the function for error messages."""
+    """Poll agent status every 0.5s until state=running on the expected port
+    AND alive (see _agent_alive). Returns the status dict, or None on timeout.
+    The last status seen is stashed on the function for error messages."""
     deadline = time.time() + timeout_s
+    expected_port = (config.get("ports") or {}).get("rpc_server")
     first_seq = None
     last = None
     while True:
         last = adb.agent_status(config)
-        if last and last.get("state") == "running":
+        port_ok = not expected_port or (last and last.get("port") in (None, expected_port))
+        if last and last.get("state") == "running" and port_ok:
             if first_seq is None and isinstance(last.get("heartbeat_seq"), int):
                 first_seq = last["heartbeat_seq"]
             if _agent_alive(last, first_seq):
@@ -532,20 +539,24 @@ def _reusable_agent(config):
         # running agent is on the wrong port (pre-18080 leftover):
         # do not reuse it; shell/agent paths relaunch correctly.
         return None
+    if status.get("ggml_build") and "b12887" not in str(status.get("ggml_build")):
+        return None
     if adb.agent_status_fresh(status):
         return status
     return _wait_agent_running(config, 3)
 
 
-def _agent_result(status):
+def _agent_result(status, reused=False):
     pid = status.get("pid")
     return {"rpc_pid": pid, "phone_transport": "agent",
-            "agent_host": status.get("host"), "agent_pid": pid}
+            "agent_host": status.get("host"), "agent_pid": pid,
+            "reused": reused}
 
 
-def _shell_result(pid):
+def _shell_result(pid, reused=False):
     return {"rpc_pid": pid, "phone_transport": "shell",
-            "agent_host": None, "agent_pid": None}
+            "agent_host": None, "agent_pid": None,
+            "reused": reused}
 
 
 def _try_shell(config, serial):
@@ -559,7 +570,7 @@ def _try_shell(config, serial):
         if rpc_pid:
             print("rpc-server already on the phone.")
             _phone_cache_update(serial, shell_bind="ok")
-            return _shell_result(rpc_pid), False, None
+            return _shell_result(rpc_pid, reused=True), False, None
         print("starting rpc-server on the phone...")
         rpc_pid = adb.start_rpc_server(config)
     except TFError as e:
@@ -654,7 +665,7 @@ def _phone_setup(config, transport_pref="auto"):
         if status is not None:
             print("agent already running on the phone (PID " +
                   str(status.get("pid")) + ", host " + str(status.get("host")) + ").")
-            return _agent_result(status)
+            return _agent_result(status, reused=True)
     if pref == "agent":
         return _start_agent(config, serial)
     if pref == "shell":
@@ -811,6 +822,15 @@ class _StackLock:
         return False
 
 
+def _stack_is_live(state, config):
+    """True only when a recorded 'up' state actually has a live server."""
+    if not state or state.get("status") != "up":
+        return False
+    server_port = state.get("server_port", config["ports"]["llama_server"])
+    llama_pid = state.get("llama_pid")
+    return bool((llama_pid and pm.pid_alive(llama_pid)) or _healthy(server_port))
+
+
 def _do_up(args):
     """Start the stack and prove the first token. Returns a dict for the
     backend / API (the CLI wrapper cmd_up prints the same lines and
@@ -833,22 +853,28 @@ def _do_up(args):
     model_name = model.name
     mock = adb.MOCK
     cpu_only = bool(getattr(args, "cpu_only", False))
+    force_split = bool(getattr(args, "force_split", False))
     # Idempotent fast path: a healthy stack for the same model is already up.
+    # Ignore stale "up" state if llama-server died so recovery works cleanly.
     state = pm.load_state()
-    if (state and state.get("status") == "up" and state.get("model") != model_name
-            and not getattr(args, "dry_run", False)):
-        raise TFError("TF-ORCH-017",
-                      "already up with " + str(state.get("model")) + "; you asked for " + model_name + ".",
-                      "run: python tetherflow.py down, then up with the new model.")
-    if (state and state.get("status") == "up" and state.get("model") == model_name
-            and bool(state.get("spec")) != spec_on
-            and not getattr(args, "dry_run", False)):
-        raise TFError("TF-ORCH-017",
-                      "already up with spec " + ("on" if state.get("spec") else "off")
-                      + "; you asked for spec " + ("on" if spec_on else "off") + ".",
-                      "run: python tetherflow.py down, then up again.")
-    if (state and state.get("status") == "up" and state.get("model") == model_name
-            and not getattr(args, "dry_run", False) and not cpu_only):
+    if not getattr(args, "dry_run", False) and _stack_is_live(state, config):
+        if state.get("model") != model_name:
+            raise TFError("TF-ORCH-017",
+                          "already up with " + str(state.get("model")) + "; you asked for " + model_name + ".",
+                          "run: python tetherflow.py down, then up with the new model.")
+        if bool(state.get("spec")) != spec_on:
+            raise TFError("TF-ORCH-017",
+                          "already up with spec " + ("on" if state.get("spec") else "off")
+                          + "; you asked for spec " + ("on" if spec_on else "off") + ".",
+                          "run: python tetherflow.py down, then up again.")
+        if bool(state.get("mode") == "cpu_only") != cpu_only:
+            raise TFError("TF-ORCH-017",
+                          "already up in mode " + str(state.get("mode")) + ".",
+                          "run: python tetherflow.py down, then up with the new mode.")
+        if force_split and state.get("mode") == "laptop_only":
+            raise TFError("TF-ORCH-017",
+                          "already up in laptop_only mode; you asked for --force-split.",
+                          "run: python tetherflow.py down, then up with --force-split.")
         server_port = state.get("server_port", config["ports"]["llama_server"])
         if pm.port_in_use(server_port) and _healthy(server_port):
             print("already up: http://127.0.0.1:" + str(server_port) + " (" + model_name + ", since " + str(state.get("started", "?")) + ")")
@@ -875,6 +901,14 @@ def _do_up(args):
         raise TFError(code, str(e), "Check the model file and context, then retry.")
     print("fit: " + plan["fit"] + " - " + plan["reason"] + " [" + _t() + "]")
     _any_mock = mock or os.environ.get("TETHERFLOW_MOCK") == "2"
+    if spec_on and not _any_mock and not any(a.get("compute") == "gpu" for a in plan.get("assignments", [])):
+        from planner.gpu_detect import detect_gpu
+        if not detect_gpu().get("gpu_available"):
+            raise TFError("TF-SPEC-002",
+                          "--spec pins the draft model to an NVIDIA GPU (" +
+                          str(config.get("spec", {}).get("device", "CUDA0")) +
+                          "), which was not detected on this laptop.",
+                          "run without --spec (turn off Guess model).")
     ok, detail = (True, "mock") if _any_mock else model_integrity(model)
     if not ok:
         raise TFError("TF-PLAN-004", "Model file problem: " + detail,
@@ -953,13 +987,14 @@ def _do_up(args):
     wake_prior = None
     joined = False
     saved_starting = False
+    fwd_created = None
     try:
         # Step 2: phone present. Step 3: temp guard.
         temp = None
         if use_phone:
-            if not adb.device_present(config):
-                raise TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",
-                              "Run: .\\platform-tools\\adb.exe devices")
+            issue = adb.device_issue(config)
+            if issue is not None:
+                raise issue
             temp = adb.phone_temp_c(config)
             print("phone temp: " + str(temp) + "C [" + _t() + "]")
             if temp > config["phone"]["temp_max_c"]:
@@ -1006,7 +1041,10 @@ def _do_up(args):
                   " (PID " + str(rpc_pid) + ") [" + _t() + "].")
             # Step 7: adb forward + liveness (a reused server must answer).
             fwd = AdbForward(config, rpc_port)
-            print("adb forward: " + fwd.ensure() + " [" + _t() + "]")
+            fwd_state = fwd.ensure()
+            if fwd_state == "created":
+                fwd_created = fwd
+            print("adb forward: " + fwd_state + " [" + _t() + "]")
             if not _rpc_port_answers(rpc_port):
                 print("warn: phone server PID " + str(rpc_pid) + " does not answer on :" + str(rpc_port) + "; restarting it.")
                 if phone_transport == "agent":
@@ -1201,6 +1239,21 @@ def _do_up(args):
             _phone_thread.join(timeout=30)
         if llama_pid:
             pm.stop_pid_tree(llama_pid)
+        if use_phone and _phone_out.get("phone_transport") and not _phone_out.get("reused"):
+            try:
+                if _phone_out.get("phone_transport") == "agent":
+                    adb.agent_stop(config)
+                else:
+                    pid = adb.pidof(config, "rpc-server")
+                    if pid:
+                        adb.shell(config, "kill " + pid)
+            except TFError:
+                pass
+        if fwd_created is not None:
+            try:
+                fwd_created.remove()
+            except TFError:
+                pass
         if wake_prior is not None:
             _wake_lock_restore(config, wake_prior)
         if saved_starting:
@@ -1272,6 +1325,10 @@ def _do_down(args):
         print("adb forward: " + fwd.remove())
     except TFError as e:
         print("warn: could not remove adb forward (" + e.message + "). Continuing cleanup.")
+    if state and state.get("watchdog_pid"):
+        pm.stop_named_process(state["watchdog_pid"], ["python.exe", "pythonw.exe"])
+    if state and state.get("wake_prior") is not None:
+        _wake_lock_restore(config, state["wake_prior"])
     for _ in range(10):
         if not pm.port_in_use(server_port) and not pm.port_in_use(rpc_port):
             break
@@ -1282,11 +1339,11 @@ def _do_down(args):
     if pm.port_in_use(rpc_port):
         raise TFError("TF-ORCH-005", "Port " + str(rpc_port) + " still in use after down.",
                       "run .\\platform-tools\\adb.exe forward --remove-all, then retry.")
-    if state and state.get("watchdog_pid"):
-        pm.stop_named_process(state["watchdog_pid"], ["python.exe", "pythonw.exe"])
-    if state and state.get("wake_prior") is not None:
-        _wake_lock_restore(config, state["wake_prior"])
     pm.clear_state()
+    try:
+        (REPO_ROOT / ".tetherflow-watchdog.json").unlink(missing_ok=True)
+    except Exception:
+        pass
     print("down: clean. Ports " + str(rpc_port) + " + " + str(server_port) + " free.")
     return {"status": "down", "server_port": server_port, "rpc_port": rpc_port}
 
@@ -1297,16 +1354,37 @@ def cmd_down(args):
     return 0
 
 
+def _start_lock_alive():
+    lock_path = REPO_ROOT / ".tetherflow-stack.lock"
+    if not lock_path.exists():
+        return False
+    try:
+        owner = int(lock_path.read_text(encoding="utf-8").strip())
+        return bool(owner and pm.pid_alive(owner))
+    except (OSError, ValueError):
+        return False
+
+
 def do_status(args):
     """Show the stack state. Returns a dict for the backend / API; the CLI
     wrapper cmd_status returns the exit code. Prints as before."""
     config = _config()
     state = pm.load_state()
     if state and state.get("status") == "starting":
-        # Distinct from down: reporting down invited a second Start (C1).
-        print("status: starting (model " + str(state.get("model", "?")) + ").")
-        return {"status": "starting", "model": state.get("model"),
-                "started": state.get("started")}
+        # If neither the start lock nor llama-server is alive, the start crashed.
+        llama_pid = state.get("llama_pid")
+        if _start_lock_alive() or (llama_pid and pm.pid_alive(llama_pid)):
+            # Distinct from down: reporting down invited a second Start (C1).
+            print("status: starting (model " + str(state.get("model", "?")) + ").")
+            return {"status": "starting", "model": state.get("model"),
+                    "started": state.get("started")}
+        print("status: failed (stale starting state) - model " + str(state.get("model", "?")) + " since " + str(state.get("started", "?")))
+        return {"status": "failed", "reason": "stale starting state (start process died)",
+                "model": state.get("model"), "started": state.get("started"),
+                "server_port": state.get("server_port", config["ports"]["llama_server"]),
+                "llama_pid": llama_pid, "llama_alive": False,
+                "port_listening": False, "health_ok": False,
+                "phone_rpc_pid": None, "phone_log_last_line": None}
     if not state or state.get("status") != "up":
         print("status: down (no state file).")
         return {"status": "down", "reason": "no state file"}
@@ -1714,30 +1792,37 @@ def _bench_one(server_port, prompt, max_tokens):
     tokens = 0
     draft_n = None
     draft_accepted = None
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
-            try:
-                ev = json.loads(payload)
-            except ValueError:
-                continue
-            delta = (ev.get("choices") or [{}])[0].get("delta") or {}
-            if delta.get("content"):
-                if first_at is None:
-                    first_at = time.time()
-                tokens += 1  # fallback if usage chunk never arrives
-            usage = ev.get("usage") or {}
-            if usage.get("completion_tokens"):
-                tokens = max(tokens, int(usage["completion_tokens"]))
-            timings = ev.get("timings") or {}
-            if timings.get("draft_n") is not None:
-                draft_n = int(timings["draft_n"])
-                draft_accepted = int(timings.get("draft_n_accepted") or 0)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(payload)
+                except ValueError:
+                    continue
+                delta = (ev.get("choices") or [{}])[0].get("delta") or {}
+                if delta.get("content"):
+                    if first_at is None:
+                        first_at = time.time()
+                    tokens += 1  # fallback if usage chunk never arrives
+                usage = ev.get("usage") or {}
+                if usage.get("completion_tokens"):
+                    tokens = max(tokens, int(usage["completion_tokens"]))
+                timings = ev.get("timings") or {}
+                if timings.get("draft_n") is not None:
+                    draft_n = int(timings["draft_n"])
+                    draft_accepted = int(timings.get("draft_n_accepted") or 0)
+    except urllib.error.HTTPError as e:
+        raise TFError("TF-BENCH-003", "bench got HTTP " + str(e.code) + " from llama-server.",
+                      "check logs/*/llama-server.log, then down + up.")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise TFError("TF-BENCH-003", "bench lost connection to llama-server: " + str(getattr(e, "reason", e)) + ".",
+                      "check phone/server health, then down + up.")
     total = time.time() - t0
     ttft = (first_at - t0) if first_at else total
     gen = max(0.001, total - ttft)

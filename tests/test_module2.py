@@ -94,6 +94,52 @@ def t_bad_file():
     except ValueError as e:
         assert "TF-PLAN-002" in str(e)
 
+def t_phone_swap_and_serial_pin():
+    import types
+    from planner import device_probe
+    tmp_cache = Path(tempfile.mkdtemp()) / "phonecache.json"
+    tmp_cache.write_text(json.dumps({
+        "OLD_SERIAL": {"model": "OldPhone", "android_ver": "12", "cores": 6, "cpu": "qcom", "total_kb": 8000000}
+    }), encoding="utf-8")
+    orig_cache_path = device_probe._cache_path
+    orig_run = device_probe.subprocess.run
+    seen_cmds = []
+
+    def fake_run(cmd, **kw):
+        seen_cmds.append(cmd)
+        joined = " ".join(cmd)
+        if cmd[-1] == "devices":
+            return types.SimpleNamespace(returncode=0, stdout="List of devices attached\nNEW_SERIAL\tdevice\n", stderr="")
+        if "-s" in cmd and cmd[cmd.index("-s") + 1] == "OLD_SERIAL":
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="error: device 'OLD_SERIAL' not found")
+        if "-s" in cmd and cmd[cmd.index("-s") + 1] == "NEW_SERIAL":
+            out = "\n".join([
+                "MemTotal:        8000000 kB",
+                "MemAvailable:    4500000 kB",
+                "__TF_MODEL__", "NewPhone",
+                "__TF_ANDROID__", "15",
+                "__TF_CORES__", "8",
+                "__TF_HW__", "qcom",
+                "__TF_BATT__", "temperature: 300", "level: 85", "status: 2",
+            ])
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+        raise AssertionError("unexpected adb command without -s: " + joined)
+
+    try:
+        device_probe._cache_path = lambda: tmp_cache
+        device_probe.subprocess.run = fake_run
+        test_cfg = json.loads(json.dumps(cfg))
+        test_cfg["phone"]["serial"] = ""
+        dev = device_probe.probe_phone(test_cfg)
+        assert dev.device_id == "NEW_SERIAL" and dev.model == "NewPhone", dev
+        assert any("-s" in c and "OLD_SERIAL" in c for c in seen_cmds)
+        test_cfg["phone"]["serial"] = "NEW_SERIAL"
+        dev2 = device_probe.probe_phone(test_cfg)
+        assert dev2.device_id == "NEW_SERIAL"
+    finally:
+        device_probe._cache_path = orig_cache_path
+        device_probe.subprocess.run = orig_run
+
 check("3B fits_laptop GPU", t_3b)
 check("7B fits_laptop", t_7b)
 check("14B fits at current RAM (C4 planner)", t_14b_now)
@@ -101,6 +147,7 @@ check("14B does_not_fit at low RAM", t_14b_low)
 check("14B fits at high RAM, phone capped", t_14b_high)
 check("70B does_not_fit", t_70b)
 check("bad file fail-fast TF-PLAN-001/002", t_bad_file)
+check("phone swap invalidates stale cache + config serial pin", t_phone_swap_and_serial_pin)
 print(f"{sum(1 for _, ok, _ in checks if ok)}/{len(checks)} checks PASS")
 if any(not ok for _, ok, _ in checks):
     sys.exit(1)
