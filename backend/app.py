@@ -8,7 +8,6 @@
 # TF-API-000 shape for unexpected errors, doctor/fit/devices caches,
 # job cleared on stop, plus /api/models, /api/preflight, /api/runs,
 # /api/reset.
-import argparse
 import json
 import re
 import sys
@@ -27,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config_loader import load_config
 from mock.mock_devices import get_mock_devices
-from orchestrator.cli import do_doctor, do_down, do_status, resolve_model
+from orchestrator.cli import do_doctor, do_status, resolve_model
 from orchestrator.errors import TFError
 from contracts.models import DeviceStatus
 from planner.device_probe import probe_laptop, probe_phone
@@ -381,50 +380,30 @@ def api_fit(model: str = "3B", ctx: int | None = None):
 def api_start(req: StartRequest):
     job, err = jobs.start_job(req.model, req.cpu_only, req.tensor_split,
                               force_split=req.force_split, spec=req.spec,
-                              on_done=_clear_caches)
+                              on_start=_clear_caches, on_done=_clear_caches)
     if err:
         return JSONResponse(status_code=409, content=err)
-    _clear_caches()
     return {"status": "starting", "job_id": job["job_id"], "model": job["model"]}
 
 
 @app.post("/api/stop")
 def api_stop():
-    job = jobs.get_job()
-    if job and job.get("status") == "starting":
-        return JSONResponse(status_code=409, content={
-            "error": "TF-API-002",
-            "message": "A start is in progress. Wait for it to finish, then press Stop.",
-            "fix": "If the start is stuck, run: python tetherflow.py down --force",
-        })
     try:
-        result = call_quiet(do_down, argparse.Namespace(force=False))
+        return jobs.stop_or_reset(force=False, on_done=_clear_caches)
     except TFError as e:
         status, body = _tf_error_response(e)
         return JSONResponse(status_code=status, content=body)
-    jobs.clear_job()
-    _clear_caches()
-    return result
 
 
 @app.post("/api/reset")
 def api_reset():
     """One-click demo recovery between judge groups: stop whatever is
-    running (errors ignored), clear job + caches."""
-    job = jobs.get_job()
-    if job and job.get("status") == "starting":
-        # Reset-during-start used to corrupt job + stack state.
-        return JSONResponse(status_code=409, content={
-            "error": "TF-API-002",
-            "message": "A start is in progress. Wait for it to finish, then reset.",
-            "fix": "If the start is stuck, run: python tetherflow.py down --force"})
+    running (non-lock errors ignored), clear job + caches."""
     try:
-        call_quiet(do_down, argparse.Namespace(force=True))
-    except Exception:
-        pass
-    jobs.clear_job()
-    _clear_caches()
-    return {"status": "reset"}
+        return jobs.stop_or_reset(force=True, on_done=_clear_caches)
+    except TFError as e:
+        status, body = _tf_error_response(e)
+        return JSONResponse(status_code=status, content=body)
 
 
 def _starting_guard():

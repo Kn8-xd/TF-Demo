@@ -28,7 +28,7 @@ def fit_params_exe():
     return "llama-fit-params.exe" if sys.platform.startswith("win") else "llama-fit-params"
 
 
-def port_in_use(port, timeout=1):
+def port_in_use(port, timeout=0.2):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.settimeout(timeout)
@@ -135,9 +135,65 @@ def is_llama_pid(pid):
     if not pid_alive(pid):
         return False
     if sys.platform.startswith("win"):
-        image = _process_image_name(pid)
-        return image is not None and image.lower() == llama_server_exe().lower()
+        try:
+            import psutil
+            name = (psutil.Process(int(pid)).name() or "").lower()
+            return name == llama_server_exe().lower()
+        except Exception as e:
+            try:
+                import psutil as _ps
+                if isinstance(e, _ps.NoSuchProcess):
+                    return False
+            except Exception:
+                pass
+            image = _process_image_name(pid)
+            return image is not None and image.lower() == llama_server_exe().lower()
     return True
+
+
+def _stop_psutil_verified(pid, allowed_names, include_children=False, wait_s=2.0):
+    """Verify Windows image name, terminate gracefully, wait, then kill stragglers.
+    Returns True when handled (including already-dead or PID reused); False falls back."""
+    try:
+        import psutil
+        proc = psutil.Process(int(pid))
+        if sys.platform.startswith("win"):
+            name = (proc.name() or "").lower()
+            if name not in allowed_names:
+                return True  # PID reused by another binary; do not touch it
+        targets = []
+        if include_children:
+            try:
+                targets.extend(proc.children(recursive=True))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        targets.append(proc)
+        for p in targets:
+            try:
+                p.terminate()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                return False
+        _, alive = psutil.wait_procs(targets, timeout=wait_s)
+        for p in alive:
+            try:
+                p.kill()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                return False
+        if alive:
+            psutil.wait_procs(alive, timeout=0.5)
+        return True
+    except Exception as e:
+        try:
+            import psutil as _ps
+            if isinstance(e, _ps.NoSuchProcess):
+                return True
+        except Exception:
+            pass
+        return False
 
 
 def stop_pid_tree(pid):
@@ -145,6 +201,8 @@ def stop_pid_tree(pid):
     it is still llama-server.exe, so a reused PID can never kill an
     innocent process."""
     if not pid:
+        return
+    if _stop_psutil_verified(pid, {llama_server_exe().lower()}, include_children=True):
         return
     if sys.platform.startswith("win"):
         image = _process_image_name(pid)
@@ -166,11 +224,14 @@ def stop_named_process(pid, image_names):
     (used for the watchdog, which runs under python.exe)."""
     if not pid:
         return
+    allowed = {n.lower() for n in image_names}
+    if _stop_psutil_verified(pid, allowed, include_children=False):
+        return
     if sys.platform.startswith("win"):
         image = _process_image_name(pid)
         if image is None:
             return
-        if image.lower() not in [n.lower() for n in image_names]:
+        if image.lower() not in allowed:
             return
         subprocess.run(["taskkill", "/F", "/PID", str(pid)],
                        capture_output=True, timeout=15)
@@ -184,6 +245,33 @@ def stop_named_process(pid, image_names):
 def stop_llama_servers_by_image():
     """Force escape hatch: kill every llama-server process by image name.
     Only used by `down --force`."""
+    target = llama_server_exe().lower()
+    fallback = False
+    try:
+        import psutil
+        procs = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                if (proc.info.get("name") or "").lower() == target:
+                    proc.terminate()
+                    procs.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                fallback = True
+        if procs:
+            _, alive = psutil.wait_procs(procs, timeout=2.0)
+            for p in alive:
+                try:
+                    p.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    fallback = True
+            if alive:
+                _, still = psutil.wait_procs(alive, timeout=0.5)
+                if still:
+                    fallback = True
+    except Exception:
+        fallback = True
+    if not fallback:
+        return
     if sys.platform.startswith("win"):
         subprocess.run(["taskkill", "/F", "/IM", llama_server_exe()],
                        capture_output=True, timeout=15)

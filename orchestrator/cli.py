@@ -893,6 +893,26 @@ def _wake_lock_restore(config, prior):
         pass
 
 
+def _read_lock_owner(lock_path, wait_fresh=False):
+    """Return integer owner PID from a lock file, waiting briefly if just created."""
+    attempts = 4 if wait_fresh else 1
+    for i in range(attempts):
+        try:
+            raw = lock_path.read_text(encoding="utf-8").strip()
+            if raw:
+                return int(raw)
+            if not wait_fresh or i + 1 >= attempts:
+                return None
+            if (time.time() - lock_path.stat().st_mtime) >= 1.0:
+                return None
+        except OSError:
+            return None
+        except ValueError:
+            return None
+        time.sleep(0.05)
+    return None
+
+
 class _StackLock:
     """Inter-process lock across do_up/do_down (audit2 C1): two ups
     (CLI + dashboard) used to orphan servers and fake READY off the
@@ -905,15 +925,22 @@ class _StackLock:
         for _ in range(2):
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
+                try:
+                    os.write(fd, str(os.getpid()).encode())
+                finally:
+                    os.close(fd)
                 self.acquired = True
                 return self
             except FileExistsError:
-                try:
-                    owner = int(self.path.read_text(encoding="utf-8").strip())
-                except (OSError, ValueError):
-                    owner = None
+                owner = _read_lock_owner(self.path, wait_fresh=True)
+                if owner is None and self.path.exists():
+                    try:
+                        if (time.time() - self.path.stat().st_mtime) < 1.0:
+                            raise TFError("TF-ORCH-015",
+                                          "another up/down is starting right now.",
+                                          "wait a moment, then check: python tetherflow.py status")
+                    except OSError:
+                        pass
                 if owner and pm.pid_alive(owner):
                     raise TFError("TF-ORCH-015",
                                   "another up/down is already running (PID " + str(owner) + ").",
@@ -928,7 +955,9 @@ class _StackLock:
     def __exit__(self, *exc):
         if self.acquired:
             try:
-                self.path.unlink()
+                owner = _read_lock_owner(self.path)
+                if owner is None or owner == os.getpid():
+                    self.path.unlink()
             except OSError:
                 pass
         return False
@@ -967,6 +996,14 @@ def _do_up(args):
     cpu_only = bool(getattr(args, "cpu_only", False))
     force_split = bool(getattr(args, "force_split", False))
     no_phone = bool(getattr(args, "no_phone", False))
+    if no_phone and (force_split or override is not None):
+        raise TFError("TF-ORCH-017",
+                      "--no-phone cannot combine with --force-split or --tensor-split.",
+                      "drop --no-phone to split across the phone, or remove --force-split/--tensor-split.")
+    if cpu_only and (force_split or override is not None):
+        raise TFError("TF-ORCH-017",
+                      "--cpu-only runs on laptop CPU only, so it cannot combine with --force-split or --tensor-split.",
+                      "drop --cpu-only to use GPU/phone, or remove --force-split/--tensor-split.")
     # Idempotent fast path: a healthy stack for the same model is already up.
     # Ignore stale "up" state if llama-server died so recovery works cleanly.
     state = pm.load_state()
@@ -984,6 +1021,10 @@ def _do_up(args):
             raise TFError("TF-ORCH-017",
                           "already up in mode " + str(state.get("mode")) + ".",
                           "run: python tetherflow.py down, then up with the new mode.")
+        if no_phone and state.get("mode") == "split":
+            raise TFError("TF-ORCH-017",
+                          "already up in split mode (using the phone); you asked for --no-phone.",
+                          "run: python tetherflow.py down, then up with --no-phone.")
         if force_split and state.get("mode") == "laptop_only":
             raise TFError("TF-ORCH-017",
                           "already up in laptop_only mode; you asked for --force-split.",
@@ -1449,12 +1490,27 @@ def _do_down(args):
             print("stopped llama-server (PID " + str(state["llama_pid"]) + ").")
         else:
             print("llama-server already stopped (PID " + str(state["llama_pid"]) + ").")
+    wake_restored = False
     try:
         if adb.device_present(config):
-            pid = adb.pidof(config, "rpc-server")
-            if pid:
-                adb.shell(config, "kill " + pid)
-                print("stopped rpc-server on the phone (PID " + pid + ").")
+            wake_prior = state.get("wake_prior") if state else None
+            if wake_prior is not None and str(wake_prior) not in ("0", "1", "2", "3", "7"):
+                wake_prior = "0"
+            # One shell call for rpc-server pidof+kill (+ wake-lock restore when saved).
+            cmd = 'p=$(pidof rpc-server 2>/dev/null); [ -n "$p" ] && kill $p 2>/dev/null; echo "killed:$p"'
+            if wake_prior is not None:
+                cmd += "; settings put global stay_on_while_plugged_in " + str(wake_prior)
+            out = adb.shell(config, cmd)
+            if wake_prior is not None:
+                wake_restored = True
+            killed_pids = ""
+            for ln in out.splitlines():
+                if ln.startswith("killed:"):
+                    killed_pids = ln.split(":", 1)[1].strip()
+            if not killed_pids and out.strip().isdigit():
+                killed_pids = out.strip()
+            if killed_pids:
+                print("stopped rpc-server on the phone (PID " + killed_pids + ").")
             # Agent transport: STOP intent (the agent kills its own
             # process). Also on --force, where state may be missing but
             # an agent could still be holding the port. Warn-not-fail:
@@ -1472,7 +1528,7 @@ def _do_down(args):
         print("adb forward: " + fwd.remove())
     except TFError as e:
         print("warn: could not remove adb forward (" + e.message + "). Continuing cleanup.")
-    if state and state.get("wake_prior") is not None:
+    if state and state.get("wake_prior") is not None and not wake_restored:
         _wake_lock_restore(config, state["wake_prior"])
     # Windows WDDM CUDA teardown can take >5s after taskkill /F; wait up to 15s
     # (exits immediately as soon as both ports are free).
@@ -1505,11 +1561,13 @@ def _start_lock_alive():
     lock_path = REPO_ROOT / ".tetherflow-stack.lock"
     if not lock_path.exists():
         return False
-    try:
-        owner = int(lock_path.read_text(encoding="utf-8").strip())
-        return bool(owner and pm.pid_alive(owner))
-    except (OSError, ValueError):
-        return False
+    owner = _read_lock_owner(lock_path, wait_fresh=True)
+    if owner is None:
+        try:
+            return (time.time() - lock_path.stat().st_mtime) < 1.0
+        except OSError:
+            return False
+    return bool(pm.pid_alive(owner))
 
 
 def do_status(args):
