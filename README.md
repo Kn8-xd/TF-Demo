@@ -18,9 +18,10 @@ On an HP Victus (RTX 4050 6 GB, 16 GB RAM) + Samsung Galaxy M51 (8 GB):
 | What | Number |
 |---|---|
 | 3B split run (GPU 33 + phone 3 layers) | **10.95 tok/s median**, TTFT 0.43–0.94 s (`bench`) |
-| 14B split + speculative decoding (GPU 24 + CPU 20 + phone 4) | **6.27 tok/s median** on OnePlus Nord 4, 5.77 Nord CE4, 5.01 Galaxy M51, 4.21 iQOO Z9; phone proof ~651 MB |
-| Cold `up` to first token (3B) | **14.5–16.9 s**, phone proof 162 MB of weights held |
-| `doctor` (12 checks, parallel) | **3.0 s** |
+| 14B split + speculative decoding (GPU 24 + CPU 20 + phone 4) | **6.27 tok/s median** cool OnePlus Nord 4 (`4.65–5.49` warm), `5.77` Nord CE4, `5.01` Galaxy M51, `4.21` iQOO Z9; phone proof ~638–651 MB |
+| 14B laptop-only + speculative decoding (GPU 24 + CPU 24) | **8.51 tok/s median** (`bench`, 0.5B draft pinned `CUDA0`) |
+| `up` to first token (14B force-split + warm phone RPC cache) | **15.9–20.4 s** (~40 s cold uncached); 3B split **14.5–16.9 s** |
+| `doctor` (12 checks, parallel) | **2.7–3.0 s** |
 | Phone compute proof | M51 burned 31.24 CPU-seconds generating 50 tokens with 12/36 layers |
 
 TetherFlow adds **capacity, not speed**: generation is bottlenecked by the

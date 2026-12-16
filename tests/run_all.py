@@ -24,6 +24,7 @@ TESTS = [
     "tests/test_batch1.py",
     "tests/test_batch2.py",
     "tests/test_batch3.py",
+    "tests/test_batch4.py",
 ]
 
 failed = []

@@ -4,9 +4,9 @@
 
 1. Laptop plugged in, Battery Saver OFF, Windows Update paused.
 2. Close browser tabs except ONE dashboard tab. Free RAM is fit headroom.
-3. Phone charged >60%, USB Debugging on, cable that worked in rehearsal.
-4. `python tetherflow.py doctor --model 14B` — all PASS (fit-params WARN is OK).
-5. One full rehearsal: `up --model 14B`, one chat, `bench`, `down`.
+3. Phone charged >60%, cooled below **33 C** before live demo (`>= 35 C` risks clock throttling), USB Debugging on, cable that worked in rehearsal.
+4. `python tetherflow.py doctor --model 14B` — 12/12 PASS (~2.7s; fit-params WARN is OK).
+5. One full rehearsal: `up --model 14B --force-split --spec` (~15.9–20.4s warm cache), one chat, `bench`, `down` (~2.8s).
 6. Dashboard: Demo-safe ON (effects off, Ink, 14B), Presenter mode tested once.
 7. Airplane mode ON for the demo itself — proves offline. (Turn it on
    AFTER rehearsal; ADB over USB does not need network.)
@@ -46,8 +46,7 @@
   the phone catches stale binaries.
 - Planner minimizes phone layers: phone only takes what laptop RAM
   cannot hold (capped 50%).
-- Measured: 3B split 10.95 tok/s median, TTFT ~0.5s, up 14.5-16.9s,
-  doctor 3.0s, phone proof 162 MB (3 layers) / 567 MB (12 layers).
+- Measured: 14B split+spec **6.27 tok/s** median cool Nord 4 (`4.65–5.49` warm; `5.77` Nord CE4, `5.01` Galaxy M51, `4.21` iQOO Z9), phone proof **~638–651 MB**, warm `up` **15.9–20.4s** (~40s cold); laptop-only 14B+spec **8.51 tok/s**; 3B split **10.95 tok/s** (TTFT ~0.5s, proof 162 MB @ 3 layers / 567 MB @ 12 layers); `doctor` **2.7–3.0s**.
 
 
 ## Speculative decoding ("guessing model") — keep/kill criteria

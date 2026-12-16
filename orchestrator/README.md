@@ -37,7 +37,7 @@ python tetherflow.py bench [--max-tokens 128]
   phone so the logic runs with no hardware.
 - `transport.py` — `AdbForward`: `ensure()` / `is_live()` / `remove()`.
 - `process_manager.py` — PID state file (`.tetherflow-state.json`),
-  `taskkill /T`, per-run log dirs (`logs/YYYYMMDD-HHMMSS/`).
+  `psutil` image-verified shutdown (`taskkill`/`pkill` fallback), per-run log dirs (`logs/YYYYMMDD-HHMMSS/`).
 - `watchdog.py` — polls `/health` + phone RPC (2s fresh -> 5s stable); if
   phone RPC dies in split mode (shell or agent), attempts one full-stack
   recovery (stops `llama-server`, restarts phone RPC on configured port,

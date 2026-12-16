@@ -102,10 +102,6 @@
     animation:wordIn .7s var(--ease) forwards}
   @keyframes wordIn{to{opacity:1; transform:none; filter:none}}
   .controls{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:34px}
-  .seg button{position:relative; z-index:1; border:0; background:transparent; padding:10px 22px;
-    font-family:var(--mono); font-size:13px; font-weight:800; letter-spacing:.08em;
-    color:var(--ink2); transition:color .2s}
-  .seg button.on{color:var(--accent-ink)}
   .model-pick{display:flex; gap:0}
   .model-select{appearance:none; -webkit-appearance:none; background:var(--surface);
     border:1px solid var(--line); color:var(--ink); font-family:var(--mono);
@@ -387,7 +383,6 @@
     .nodes{grid-template-columns:1fr 1fr; gap:10px}
     .node .name{font-size:14.5px}
     .icon-btn .lbl{display:none}
-    .seg button{padding:10px 15px}
     .hero-bar,.hero-inner,.scroll-cue{padding-left:14px; padding-right:14px}
   }
   @media (prefers-reduced-motion:reduce){
@@ -396,9 +391,6 @@
     .word{opacity:1; transform:none; filter:none}
   }
   /* Batch D hardening */
-  .fit-dot{display:inline-block;width:7px;height:7px;margin-left:7px;vertical-align:2px;background:var(--ink3);border-radius:0}
-  .fit-dot.ok{background:var(--lime,#A3E635)}
-  .fit-dot.bad{background:var(--red,#FF4D00)}
   .stale-banner{position:fixed;top:0;left:0;right:0;z-index:90;padding:9px 16px;text-align:center;
     background:#3a1408;color:#ffb59d;font-family:var(--mono);font-size:12.5px;letter-spacing:.04em}
   body.stale .wrap,body.stale .hero{opacity:.72}
@@ -641,8 +633,8 @@
   let generating = false;
   let layerSegs = [], pLayerSegs = [], sweepTimer = null, sweepIdx = 0;
   let ramCloseArmed = false;
-  let pf = { backend: null, phone: null, fit: null, doctor: null };
-  let lastDevices = [], lastMetrics = null;
+  let pf = { backend: null, fit: null, doctor: null };
+  let lastDevices = [];
   let displayedTps = 0, targetTps = 0, tpsTween = null;
   let DEMO_SAFE = false;
   let forceSplit = false;
@@ -1093,7 +1085,6 @@
   async function refreshMetrics(){
     try {
       const m = await api("/api/metrics");
-      lastMetrics = m;
       const running = m.status === "running";
       $("modeHint").textContent = running
         ? (m.mode === "split" ? "split across USB" : m.mode === "mock" ? "mock mode" : "laptop only")
@@ -1375,7 +1366,10 @@
     doChat(text).then(() => chatInput.focus());
   }
   $("btnSend").addEventListener("click", sendFromMain);
-  $("btnStopGen").addEventListener("click", () => { if (chatAbort) chatAbort.abort(); });
+  $("btnStopGen").addEventListener("click", () => {
+    fetch("/api/chat/stop", { method: "POST" }).catch(() => {});
+    if (chatAbort) chatAbort.abort();
+  });
   chatInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) sendFromMain(); });
   $("presets").addEventListener("click", (e) => {
     const chip = e.target.closest("button[data-prompt]");
@@ -1852,10 +1846,13 @@
         ctx.fillText(label, cx, cy + R + 30);
       }
       const BLUE = "91,141,239", ORANGE = "255,77,0", LIME = "163,230,53", GREY = "140,138,128";
-      let lastSpawn = 0;
+      let lastSpawn = 0, lastDraw = 0;
       function frame(ts){
         requestAnimationFrame(frame);
         if (!visible || document.hidden || !W || DEMO_SAFE) return;
+        if (document.querySelector(".overlay.open")) return;
+        if (ts - lastDraw < 33) return;  // 30fps cap matches ambient backdrop
+        lastDraw = ts;
         tiltX += (targetTiltX - tiltX) * 0.045;
         tiltY += (targetTiltY - tiltY) * 0.045;
         ctx.clearRect(0, 0, W, H);
