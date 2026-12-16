@@ -19,7 +19,7 @@ gpu_headroom_gb = 1.0
 
 [ports]
 llama_server = 8080
-rpc_server = 50052
+rpc_server = 18080
 backend = 8000
 
 [paths]

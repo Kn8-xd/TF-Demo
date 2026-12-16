@@ -7,4 +7,5 @@ export LD_LIBRARY_PATH=/data/local/tmp
 # no ::1 fallback: phones that block shell bind (Nord 4 / OxygenOS,
 # Motorola A17) use the companion agent app instead (agent/README.md).
 HOST="${1:-127.0.0.1}"
-exec /data/local/tmp/rpc-server -H "$HOST" -t "$(nproc 2>/dev/null || echo 6)"
+PORT="${2:-50052}"
+exec /data/local/tmp/rpc-server -H "$HOST" -p "$PORT" -t "$(nproc 2>/dev/null || echo 6)"

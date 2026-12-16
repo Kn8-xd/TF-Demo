@@ -218,8 +218,9 @@ def start_rpc_server(config):
     companion agent app — see the transport selection in cli.py. The
     caller tells "bind blocked" apart from other deaths via the
     "Failed to create server socket" line in rpc-server.log."""
-    shell(config, "nohup /data/local/tmp/start-rpc.sh 127.0.0.1"
-          " >/data/local/tmp/rpc-server.log 2>&1 &")
+    shell(config, "nohup /data/local/tmp/start-rpc.sh 127.0.0.1 "
+          + str(config["ports"]["rpc_server"])
+          + " >/data/local/tmp/rpc-server.log 2>&1 &")
     delay = 0.1
     pid = ""
     for _ in range(20):
