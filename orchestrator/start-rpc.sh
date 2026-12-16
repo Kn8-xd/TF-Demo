@@ -4,8 +4,9 @@ export LD_LIBRARY_PATH=/data/local/tmp
 # Threads: explicit, from the phone's own core count (6 on the M51).
 # The binary defaults to 4; an unchosen default is a bug (C12).
 # Host: $1, default IPv4 loopback. ggml RPC is IPv4-only, so there is
-# no ::1 fallback: phones that block shell bind (Nord 4 / OxygenOS,
-# Motorola A17) use the companion agent app instead (agent/README.md).
+# no ::1 fallback. Port: $2, default 18080 — 50052 is bind-refused
+# on some phones (Nord 4/CE4, proven 2026-12-16); phones that still
+# block shell bind use the companion agent app (agent/README.md).
 HOST="${1:-127.0.0.1}"
-PORT="${2:-50052}"
+PORT="${2:-18080}"
 exec /data/local/tmp/rpc-server -H "$HOST" -p "$PORT" -t "$(nproc 2>/dev/null || echo 6)"

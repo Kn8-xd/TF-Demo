@@ -36,7 +36,7 @@ def _mock(args):
         return "List of devices attached\nMOCKPHONE01\tdevice\n"
     if joined.startswith("forward --list"):
         return "".join(
-            "MOCKPHONE01 tcp:" + port + " tcp:50052\n"
+            "MOCKPHONE01 tcp:" + port + " tcp:" + port + "\n"
             for port in sorted(_MOCK_FORWARDS)
         )
     if joined.startswith("forward --remove"):
@@ -217,7 +217,16 @@ def start_rpc_server(config):
     OS blocks shell bind (OxygenOS / Motorola class) fall back to the
     companion agent app — see the transport selection in cli.py. The
     caller tells "bind blocked" apart from other deaths via the
-    "Failed to create server socket" line in rpc-server.log."""
+    "Failed to create server socket" line in rpc-server.log.
+
+    The launcher script is pushed fresh on EVERY start (596 bytes):
+    it used to ride the build-stamp check, so a deleted or stale
+    script (e.g. pre-port-arg) was never re-sent and `up` died with
+    "nohup: exec start-rpc.sh: No such file" until a manual push
+    (proven 2026-12-16). Any phone, first try, no manual steps."""
+    script = Path(__file__).resolve().parent / "start-rpc.sh"
+    run_adb(config, ["push", str(script), "/data/local/tmp/start-rpc.sh"])
+    shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
     shell(config, "nohup /data/local/tmp/start-rpc.sh 127.0.0.1 "
           + str(config["ports"]["rpc_server"])
           + " >/data/local/tmp/rpc-server.log 2>&1 &")
@@ -362,10 +371,31 @@ def agent_install(config, apk_path):
 
 
 def agent_start(config):
-    """START intent, no host extra: the agent itself does loopback-first
-    with an accept-filtered fallback (proven on Nord 4, host=127.0.0.1)."""
+    """START intent with the config RPC port as an extra. No host
+    extra: the agent itself does loopback-first with an
+    accept-filtered fallback (proven on Nord 4, host=127.0.0.1).
+
+    The port extra is load-bearing since the default moved
+    50052 -> 18080 (2026-12-16: 50052 bind-refused on Nord 4/CE4,
+    18080 shell+spec 6.27 tok/s). Without it the agent binds its
+    old default/pref port while adb forward + llama-server point at
+    the config port, and the fallback silently serves nobody. The
+    agent saves the extra to prefs, so later manual starts match.
+
+    A leftover agent already running on a different port ignores
+    START entirely (its onStartCommand returns early), so stop it
+    first and let this START relaunch on the right port."""
+    port = int(config["ports"]["rpc_server"])
+    try:
+        status = agent_status(config)
+    except TFError:
+        status = None
+    if (status and status.get("state") == "running"
+            and status.get("port") not in (None, port)):
+        agent_stop(config)
+        time.sleep(1.0)
     shell(config, "am start-foreground-service -n " + AGENT_SERVICE +
-          " -a " + AGENT_PACKAGE + ".START")
+          " -a " + AGENT_PACKAGE + ".START --ei port " + str(port))
 
 
 def agent_stop(config):

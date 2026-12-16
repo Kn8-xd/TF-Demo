@@ -22,8 +22,8 @@ def ok(cond, label):
 
 config = load_config(str(ROOT / "tetherflow.toml"))
 ok(config["spec"]["enabled"] is False, "spec default off")
-ok(config["spec"]["n_max"] == 3, "n_max default 3")
-ok(abs(config["spec"]["reserve_vram_gb"] - 0.6) < 1e-9, "reserve 0.6")
+ok(config["spec"]["n_max"] == 2, "n_max default 2 (tuned 2026-12-15)")
+ok(abs(config["spec"]["reserve_vram_gb"] - 0.0) < 1e-9, "reserve 0.0 (tuned)")
 
 # Toggle parsing: flag wins, config fallback.
 ok(cli.spec_enabled(config, argparse.Namespace(spec=True)) is True, "--spec on")
@@ -38,7 +38,7 @@ args = cli.spec_server_args(config, Path("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gg
 joined = " ".join(args)
 ok("--spec-type draft-simple" in joined, "draft-simple mandatory")
 ok("--spec-draft-model" in joined and "0.5B" in joined, "draft path")
-ok("--spec-draft-n-max 3" in joined, "n-max 3")
+ok("--spec-draft-n-max 2" in joined, "n-max 2")
 ok("-devd CUDA0" in joined, "draft pinned CUDA0")
 ok("-ngld 99" in joined, "draft fully on GPU")
 

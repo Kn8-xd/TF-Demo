@@ -198,7 +198,7 @@ One file, in repo root. No other file holds defaults. CLI flags override config,
 - `[project]` — name = `"TetherFlow"`, version = `"0.1.0"`, mode = `"mock"` or `"live"` (default mock until Gate 1 passes)
 - `[devices]` — laptop_headroom_gb = 1.5, phone_headroom_gb = 1.0, min_phone_free_gb = 3.0, min_laptop_free_gb = 2.0
 - `[planner]` — algorithm = `"memory"` (v1) then `"memory+speed"` (after calibration), context_length = 4096, max_phone_share_pct = 50
-- `[ports]` — llama_server = 8080, rpc_server = 50052, backend = 8000, dashboard = 5173
+- `[ports]` — llama_server = 8080, rpc_server = 18080, backend = 8000
 - `[paths]` — models_dir = `"models"`, android_bin_dir = `"android/bin"`, results_dir = `"bench/results"`, log_file = `"tetherflow.log"` — all relative to repo root
 - `[transport]` — type = `"adb"` (alternative `"tethering"`), adb_path = `"platform-tools/adb.exe"`, forward_timeout_sec = 10, health_interval_sec = 2
 - `[phone]` — rpc_binary_name = `"rpc-server"`, remote_path = `"/data/local/tmp/rpc-server"`, wake_lock = true, temp_warn_c = 45, temp_max_c = 50
@@ -322,7 +322,7 @@ Fields: timestamp (IST, ISO), level (DEBUG/INFO/WARN/ERROR), module name in brac
 
 **Module 4 (Orchestrator):**
 - ADB daemon: first `adb devices` starts daemon, shows `unauthorized` before Allow — that's normal, not an error. Second run should show `device`.
-- Port conflicts: 8080 / 8000 / 50052 may already be in use. Check ports at startup, fail with clear error naming the conflicting process, don't silently pick another port (dashboard would break).
+- Port conflicts: 8080 / 8000 / 18080 may already be in use. Check ports at startup, fail with clear error naming the conflicting process, don't silently pick another port (dashboard would break).
 - Orphan processes: if `up` crashes, llama-server may keep running. `down --force` must kill by port + process name, and `up` must check for orphans first.
 - Windows path with spaces / execution policy: use relative paths, quote paths, document `Set-ExecutionPolicy -Scope Process` fix.
 

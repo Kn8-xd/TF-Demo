@@ -368,7 +368,7 @@ def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
         time.sleep(0.5)
     stage = ""
     if config is not None and llama_pid is not None:
-        stage = " Hung stage: " + _diagnose_unhealthy(config, port, rpc_port or 50052, llama_pid) + "."
+        stage = " Hung stage: " + _diagnose_unhealthy(config, port, rpc_port or config["ports"]["rpc_server"], llama_pid) + "."
     raise TFError("TF-ORCH-006", "llama-server did not answer /health within " + str(timeout) + "s." + stage,
                   "read the server log, then run: python tetherflow.py down, then up again.")
 
@@ -427,7 +427,7 @@ def _spawn_watchdog(config, run_dir, old_pid=None):
 
 
 # ------------------------------------------------------- phone transport
-# Two ways the phone can serve ggml RPC on :50052:
+# Two ways the phone can serve ggml RPC on the config port:
 #   shell — rpc-server binary pushed to /data/local/tmp, run via adb
 #           shell. No install; proven on Samsung/Vivo/iQOO.
 #   agent — companion app (agent/TetherFlowAgent.apk) running the same
@@ -527,6 +527,11 @@ def _reusable_agent(config):
     status = adb.agent_status(config)
     if not status or status.get("state") != "running":
         return None
+    _expected_port = (config.get("ports") or {}).get("rpc_server")
+    if _expected_port and status.get("port") not in (None, _expected_port):
+        # running agent is on the wrong port (pre-18080 leftover):
+        # do not reuse it; shell/agent paths relaunch correctly.
+        return None
     if adb.agent_status_fresh(status):
         return status
     return _wait_agent_running(config, 3)
@@ -598,7 +603,7 @@ def _start_agent(config, serial):
                           "agent app still not at the needed version after install.",
                           "open the TetherFlow Agent app once, then retry. "
                           "If it keeps failing, uninstall it and retry.")
-    # A shell rpc-server holding :50052 would make the agent's bind fail.
+    # A shell rpc-server holding the RPC port would make the agent's bind fail.
     shell_pid = adb.rpc_server_running(config)
     if shell_pid:
         print("stopping shell rpc-server (PID " + str(shell_pid) +
@@ -969,7 +974,7 @@ def _do_up(args):
             print("laptop-only: GPU+CPU on this machine, phone untouched.")
         else:
             print("cpu-only: no phone, no GPU. Laptop CPU only.")
-        # Step 4: ports free. Port 50052 may already be held by OUR adb
+        # Step 4: ports free. The RPC port may already be held by OUR adb
         # forward from a crashed stack; that is fine (step 7 reuses it).
         server_port = config["ports"]["llama_server"]
         rpc_port = config["ports"]["rpc_server"]
