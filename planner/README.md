@@ -20,4 +20,4 @@ Fit verdicts:
 Notes:
 - Probe RAM every run, never cache it - free RAM changes (6.8GB vs 11.1GB on the same laptop).
 - Pooled speed is bottlenecked by the slowest device (phone).
-- Per-layer size is file_size / layers average in v1.
+- Per-layer size is read from GGUF tensor metadata (`blk.<n>.*` bytes, falling back to `file_size / layers` average only when tensor sizes are unavailable), with empirical `[0.9, 1.15]` phone RSS calibration applied after `>= 3` runs.

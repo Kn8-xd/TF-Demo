@@ -16,11 +16,12 @@ python tetherflow.py bench [--max-tokens 128]
 ```
 
 - `up` — fit-gate (refuses `does_not_fit`) → device + temp guard → push
-  binary/libs if missing → start or reuse the phone rpc-server → `adb
-  forward` → llama-server with `--rpc`, `-ngl`, `--tensor-split`, Q8 KV
-  flags → `/health` poll → first-token probe → self-proof line (phone
-  VmRSS) → `run.json` + watchdog. Idempotent: a healthy stack for the
-  same model prints "already up".
+  selective `libggml*.so` + `rpc-server` if stale → start phone RPC on port
+  `18080` (shell first with `-c` / `LLAMA_CACHE` when >=2 GB free, agent APK
+  fallback) → `adb forward` → `llama-server` with `--rpc`, `-ngl`, `--tensor-split`,
+  Q8 KV flags → `/health` poll → first-token probe → self-proof line (phone
+  VmRSS / `proof_delta_kb`) → `run.json` + watchdog. Idempotent: a healthy stack
+  for the same model/mode/spec prints "already up".
 - `down` — stops llama-server, the phone rpc-server, and the forward;
   verifies both ports are free. `--force` kills by image name.
 - `status` — PIDs, ports, health, phone rpc-server PID + last log line.

@@ -4,7 +4,7 @@ For the team. If you can follow a recipe, you can run this. No coding needed —
 
 ## What is TetherFlow?
 
-Your laptop can't fit a big AI model in RAM. TetherFlow borrows your phone's RAM over a USB cable so the model can run. The laptop does the fast work, the phone holds the extra layers. Everything runs offline on your own machines — no cloud, no internet needed after setup. The phone stays completely normal (no root, no app to install).
+Your laptop can't fit a big AI model in RAM. TetherFlow borrows your phone's RAM over a USB cable so the model can run. The laptop does the fast work, the phone holds the extra layers. Everything runs offline on your own machines — no cloud, no internet needed after setup. The phone needs no root, and no app install on most phones (a small companion APK installs automatically only if the phone blocks shell sockets).
 
 ## What you need
 
@@ -39,7 +39,7 @@ The project folder from Drive has only the code. The big files are too big for G
 4. **The 3B test model**
    - Download: https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/Qwen2.5-3B-Instruct-Q4_K_M.gguf
    - This is about 1.9 GB, so it'll take a while. Create a folder called `models` inside the project folder and put the downloaded file in it. (So you end up with `models\Qwen2.5-3B-Instruct-Q4_K_M.gguf`.)
-5. **The 14B model (the demo primary) + optional 0.5B draft (for `--spec`)** — `Qwen2.5-14B-Instruct-Q4_K_M.gguf` (8,988,110,976 bytes, ~8.4 GiB) from `bartowski/Qwen2.5-14B-Instruct-GGUF` (copy from USB drive if already shared), and optionally `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (~0.37 GiB) into `models\` if testing speculative decoding (`--spec`).
+5. **The 14B model (the demo primary) + optional 0.5B draft (for `--spec`)** — `Qwen2.5-14B-Instruct-Q4_K_M.gguf` (8,988,110,976 bytes = 8.37 GiB / 8.99 GB) from `bartowski/Qwen2.5-14B-Instruct-GGUF` (copy from USB drive if already shared), and optionally `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (~0.37 GiB) into `models\` if testing speculative decoding (`--spec`).
 
 After all that, your project folder should look like this:
 
@@ -94,7 +94,7 @@ If you'd rather run it from VS Code instead of a plain terminal, it works the sa
 You're testing, not coding. Here's what helps most:
 
 1. Run `doctor` — does it report 0 FAIL (`12/12 PASS` or `10-11/12 PASS` with `WARN` only on `agent app` / `fit-params`)? If not, copy the exact output and send it to Ashrafullah.
-2. Run `up --model 3B --force-split` (or `up --model 14B --force-split`) — does it reach READY? How long did it take? Copy the full output.
+2. Run `.venv\Scripts\python.exe tetherflow.py up --model 14B --force-split --spec` (or `--model 3B --force-split`) — does it reach READY? How long did it take? Copy the full output.
 3. Open the dashboard (start.bat → http://127.0.0.1:8000/) and ask the model a few questions in the built-in chat. Does it answer? Is it slow? Does it make sense?
 4. Run `down` — does it say "down: clean"?
 5. If anything fails, don't try to fix the code. Copy the exact error message (the full text) and send it to Ashrafullah along with what you were doing when it happened.

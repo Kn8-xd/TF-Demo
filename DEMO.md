@@ -12,7 +12,7 @@
    AFTER rehearsal; ADB over USB does not need network.)
 8. Backup video on the desktop, bench JSON from rehearsal open in a tab.
 
-## The 90-second script
+## Live demo script (60s core + Q&A; top-8 finals = 3-min demo + 2-min Q&A)
 
 1. **Hook (10s):** "This 14B model needs 8.5 GB. My laptop can't spare
    it. This old phone can." Show preflight: fits_split, phone connected.
@@ -25,7 +25,7 @@
    "capacity, not speed — the phone is the bottleneck and that's the
    honest trade: a model that didn't fit at all now runs."
 5. **Close (10s):** Stop. "Down cleans up everything, phone back to
-   normal, no root, no app, no cloud."
+   normal — no root, no cloud (shell mode on most phones, companion APK fallback only if shell bind is blocked)."
 
 ## Fallback ladder (in order, no panic)
 
@@ -56,7 +56,7 @@ pinned to laptop GPU (`-devd CUDA0 -ngld 99`), target verifies.
 Needs the draft .gguf in `models/` (TF-SPEC-001 if missing).
 
 Keep it ONLY if all hold, measured on the Victus:
-- bench median >= 1.3x baseline (split 2.99 tok/s, laptop-only 5.02)
+- bench median >= 1.3x unspec baseline (14B split `2.99` -> `5.57–6.27 tok/s` cool Nord 4; laptop-only `5.02` -> `8.51 tok/s`)
 - startup grows by <= 5s
 - phone proof unchanged (~640MB for 14B force-split; a jump means
   draft layers leaked onto the phone — placement bug, stop)

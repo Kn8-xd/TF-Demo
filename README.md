@@ -8,7 +8,7 @@ phone holds and computes the rest in its RAM, via llama.cpp RPC. No root, no
 custom ROM, no app needed on most phones (auto companion APK fallback if the
 phone's OS blocks shell sockets), no cloud — fully offline after one-time setup.
 
-A 14B model at Q4 needs ~8.5 GB. Most student laptops can't spare that. An
+A 14B model at Q4 takes 8.37 GiB (8.99 GB) on disk plus KV/runtime overhead. Most student laptops can't spare that. An
 old phone in a drawer has 4+ GB sitting idle. TetherFlow pools them.
 
 ## Measured, not claimed

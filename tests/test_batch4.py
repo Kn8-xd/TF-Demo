@@ -193,4 +193,12 @@ with TestClient(app_mod.app):
 assert chat_mod._http_client is None and tel_mod._http_client is None
 ok("chunk (c) backend fixes: unstarted stream unlock, reply tokens, lifespan cleanup")
 
+# 7. Chunk (d) frontend+docs fixes: dynamic palette model sub, originHost/Port, trailing SSE flush.
+assert "sub: () => selectedModel" in static_html
+assert "if (buf.trim() && !consumeSse(buf)) return;" in static_html
+assert '"Cannot reach the backend on " + originHost' in static_html
+planner_readme = (ROOT / "planner" / "README.md").read_text(encoding="utf-8")
+assert "blk.<n>.*" in planner_readme and "file_size / layers average in v1." not in planner_readme
+ok("chunk (d) frontend+docs fixes verified")
+
 print("test_batch4: ALL " + str(checks) + " PASS")

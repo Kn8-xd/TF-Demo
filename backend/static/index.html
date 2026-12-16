@@ -875,11 +875,13 @@
   function pfItems(){
     const phone = lastDevices.find((d) => d.type === "phone");
     const items = [];
+    const originHost = window.location.host || "127.0.0.1:8000";
+    const originPort = window.location.port || "8000";
     items.push({
       state: pf.backend === null ? "warn" : pf.backend ? "pass" : "fail",
       what: "Backend reachable",
-      detail: pf.backend ? "Dashboard is talking to the TetherFlow backend." : "Cannot reach the backend on 127.0.0.1:8000.",
-      fix: pf.backend ? "" : "Start it: python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000",
+      detail: pf.backend ? "Dashboard is talking to the TetherFlow backend." : "Cannot reach the backend on " + originHost + ".",
+      fix: pf.backend ? "" : "Start it: python -m uvicorn backend.app:app --host 127.0.0.1 --port " + originPort,
       val: pf.backend ? "ok" : "—",
     });
     const phoneOn = phone && phone.connection === "connected";
@@ -1296,6 +1298,31 @@
       const decoder = new TextDecoder();
       let buf = "", tokens = 0, elapsed = 0, firstAt = null, draftAcc = null, draftTot = null;
       const sentAt = Date.now();
+      const consumeSse = (part) => {
+        for (const line of part.split("\n")){
+          if (!line.startsWith("data:")) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+          if (ev.error){
+            chatHistory.pop();
+            body.classList.remove("caret");
+            body.textContent = "Could not chat: " + (ev.error.message || "error");
+            logError(ev.error);
+            return false;
+          }
+          if (ev.token){
+            if (firstAt === null) firstAt = Date.now();
+            body.textContent += ev.token;
+            $("pLast").textContent = body.textContent;
+            chatLog.scrollTop = chatLog.scrollHeight;
+          }
+          if (ev.done){
+            tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0;
+            if (ev.draft_n != null){ draftAcc = ev.draft_n_accepted || 0; draftTot = ev.draft_n; }
+          }
+        }
+        return true;
+      };
       while (true){
         const chunk = await reader.read();
         if (chunk.done) break;
@@ -1304,30 +1331,10 @@
         while ((idx = buf.indexOf("\n\n")) !== -1){
           const part = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          for (const line of part.split("\n")){
-            if (!line.startsWith("data:")) continue;
-            let ev;
-            try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
-            if (ev.error){
-              chatHistory.pop();
-              body.classList.remove("caret");
-              body.textContent = "Could not chat: " + (ev.error.message || "error");
-              logError(ev.error);
-              return;
-            }
-            if (ev.token){
-              if (firstAt === null) firstAt = Date.now();
-              body.textContent += ev.token;
-              $("pLast").textContent = body.textContent;
-              chatLog.scrollTop = chatLog.scrollHeight;
-            }
-            if (ev.done){
-              tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0;
-              if (ev.draft_n != null){ draftAcc = ev.draft_n_accepted || 0; draftTot = ev.draft_n; }
-            }
-          }
+          if (!consumeSse(part)) return;
         }
       }
+      if (buf.trim() && !consumeSse(buf)) return;
       body.classList.remove("caret");
       if (body.textContent) chatHistory.push({ role: "assistant", content: body.textContent });
       if (tokens || elapsed){
@@ -1497,7 +1504,7 @@
 
   /* ---------- command palette ---------- */
   const ACTIONS = [
-    { label: "Start the stack", sub: selectedModel, keys: "start up run launch", run: () => doStart() },
+    { label: "Start the stack", sub: () => selectedModel, keys: "start up run launch", run: () => doStart() },
     { label: "Stop the stack", sub: "", keys: "stop down kill", run: () => doStop() },
     { label: "Add model folder", sub: "any .gguf on disk", keys: "model folder add browse gguf", run: () => openFolderPicker() },
     { label: "Next model", sub: "cycle dropdown", keys: "model next cycle switch", run: () => {
@@ -1518,10 +1525,11 @@
     paletteShown = ACTIONS.filter((a) => !query || (a.label + " " + a.keys).toLowerCase().includes(query));
     paletteSel = Math.min(paletteSel, Math.max(0, paletteShown.length - 1));
     $("paletteItems").innerHTML = paletteShown.length
-      ? paletteShown.map((a, i) =>
-          '<button type="button" class="item' + (i === paletteSel ? " sel" : "") + '" data-i="' + i + '">' +
-          esc(a.label) + (a.sub ? '<span class="sub">' + esc(a.sub) + "</span>" : "") + "</button>"
-        ).join("")
+      ? paletteShown.map((a, i) => {
+          const sub = typeof a.sub === "function" ? a.sub() : a.sub;
+          return '<button type="button" class="item' + (i === paletteSel ? " sel" : "") + '" data-i="' + i + '">' +
+            esc(a.label) + (sub ? '<span class="sub">' + esc(sub) + "</span>" : "") + "</button>";
+        }).join("")
       : '<div class="none">No matching command.</div>';
   }
   function openPalette(){
