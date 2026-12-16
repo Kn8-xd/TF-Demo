@@ -24,7 +24,7 @@ backend = 8000
 
 [paths]
 models_dir = "models"
-android_bin_dir = "android/bin"
+android_bin_dir = "llama-android/llama-b12887"
 
 [transport]
 adb_path = "platform-tools/adb.exe"
