@@ -71,7 +71,6 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0, 
     ctx_gb = _kv_gb(info, ctx)
     total_est = round(model_gb + ctx_gb, 3)
     phone_factor, cal_meta = _calibration_factor(calibration)
-    avg_layer = model_gb / total_layers if total_layers else 0
     max_phone_pct = float(config["planner"].get("max_phone_share_pct", 50))
     max_phone_layers = int(total_layers * max_phone_pct / 100)
     gpu_headroom = float(config["planner"].get("gpu_headroom_gb", 1.0))
@@ -124,10 +123,14 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0, 
     usable_vram = max(0.0, gpu_free - gpu_headroom)
     pooled = laptop_usable + phone_usable + usable_vram
     non_phone_overflow = max(0.0, total_est - laptop_usable - usable_vram)
-    if non_phone_overflow * phone_factor > phone_usable:
+    if phone is None or non_phone_overflow * phone_factor > phone_usable:
         fit = "does_not_fit"
-        cal_note = f" (phone calibrated {phone_factor}x)" if phone_factor != 1.0 else ""
-        reason = f"Does not fit pooled: needs {total_est}GB{cal_note}, pooled usable {round(pooled,2)}GB (laptop {laptop_usable} + phone {phone_usable}). Try smaller model, Q3 quant, ctx 2048, or close apps to free RAM."
+        cal_note = f" (phone calibrated {phone_factor}x)" if (phone is not None and phone_factor != 1.0) else ""
+        if phone is None:
+            reason = (f"Does not fit on laptop alone: needs {round(cpu_ram_need, 2)}GB laptop RAM "
+                      f"(usable {laptop_usable}GB), and no phone is connected.")
+        else:
+            reason = f"Does not fit pooled: needs {total_est}GB{cal_note}, pooled usable {round(pooled,2)}GB (laptop {laptop_usable} + phone {phone_usable}). Try smaller model, Q3 quant, ctx 2048, or close apps to free RAM."
         phone_layers = 0 if phone is None else min(remaining, max_phone_layers)
         laptop_layers = remaining - phone_layers
         assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone, phone_factor=phone_factor)

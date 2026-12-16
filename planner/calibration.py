@@ -8,11 +8,13 @@ import json
 import math
 import os
 import statistics
+import threading
 import time
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-calibration.json"
 PHONE_CACHE_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-phone-cache.json"
+_CAL_LOCK = threading.Lock()
 MIN_RUNS = 3
 FACTOR_MIN = 0.9
 FACTOR_MAX = 1.15
@@ -146,26 +148,27 @@ def record_run(model_name, transport, phone_layers, predicted_mb, actual_mb, pat
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     try:
-        p = _cache_path(path)
-        data = load_calibration(p)
-        valid = _entries_for(data, model_name, transport)
-        valid.append(entry)
-        by_model = data.get(model_name)
-        if not isinstance(by_model, dict):
-            by_model = {}
-        # Preserve only sanitized lists on write so corrupt siblings don't break structure.
-        cleaned_model = {}
-        for t in TRANSPORTS:
-            if t == transport:
-                cleaned_model[t] = valid[-MAX_ENTRIES:]
-            else:
-                other = _entries_for(data, model_name, t)
-                if other:
-                    cleaned_model[t] = other[-MAX_ENTRIES:]
-        data[str(model_name)] = cleaned_model
-        tmp = p.with_name(p.name + "." + str(os.getpid()) + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
+        with _CAL_LOCK:
+            p = _cache_path(path)
+            data = load_calibration(p)
+            valid = _entries_for(data, model_name, transport)
+            valid.append(entry)
+            by_model = data.get(model_name)
+            if not isinstance(by_model, dict):
+                by_model = {}
+            # Preserve only sanitized lists on write so corrupt siblings don't break structure.
+            cleaned_model = {}
+            for t in TRANSPORTS:
+                if t == transport:
+                    cleaned_model[t] = valid[-MAX_ENTRIES:]
+                else:
+                    other = _entries_for(data, model_name, t)
+                    if other:
+                        cleaned_model[t] = other[-MAX_ENTRIES:]
+            data[str(model_name)] = cleaned_model
+            tmp = p.with_name(p.name + "." + str(os.getpid()) + "." + str(threading.get_ident()) + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
         return True
     except Exception:
         return False

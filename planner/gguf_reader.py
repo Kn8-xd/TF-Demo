@@ -14,6 +14,16 @@ from gguf import GGUFReader
 
 _CACHE_FILE = ".tetherflow-ggufcache.json"
 _CACHE_LOCK = threading.Lock()
+_PATH_LOCKS = {}
+
+
+def _path_lock(key):
+    with _CACHE_LOCK:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 
 def _cache_path():
@@ -34,7 +44,7 @@ def _load_cache():
 def _save_cache(cache):
     try:
         p = _cache_path()
-        tmp = p.with_name(p.name + "." + str(os.getpid()) + ".tmp")
+        tmp = p.with_name(p.name + "." + str(os.getpid()) + "." + str(threading.get_ident()) + ".tmp")
         tmp.write_text(json.dumps(cache), encoding="utf-8")
         os.replace(tmp, p)
     except Exception:
@@ -123,60 +133,63 @@ def read_gguf_info(path):
     # Cache hit: same file (path + size + mtime) -> return the stored info.
     # The cache only ever stores a successful parse, so a hit is safe.
     key = str(p.resolve())
-    with _CACHE_LOCK:
-        try:
-            st = p.stat()
-            entry = _load_cache().get(key)
-            if isinstance(entry, dict) and entry.get("size") == st.st_size and entry.get("mtime") == st.st_mtime:
-                info = entry.get("info")
-                if isinstance(info, dict) and info.get("block_count"):
-                    return info
-        except Exception:
-            pass
-    # Cache miss: parse with GGUFReader (slow, ~11s on the 3B) and store it.
-    reader = GGUFReader(str(p))
-    arch = _get(reader, "general.architecture")
-    arch = str(arch) if arch is not None else "llama"
-    file_size_gb = round(p.stat().st_size / 1024**3, 3)
-    info = {
-        "path": str(p),
-        "file_size_gb": file_size_gb,
-        "file_size_bytes": int(p.stat().st_size),
-        "architecture": arch,
-        "block_count": _get(reader, f"{arch}.block_count"),
-        "embedding_length": _get(reader, f"{arch}.embedding_length"),
-        "context_length": _get(reader, f"{arch}.context_length"),
-        "feed_forward_length": _get(reader, f"{arch}.feed_forward_length"),
-        "head_count": _get(reader, f"{arch}.attention.head_count"),
-        "head_count_kv": _get(reader, f"{arch}.attention.head_count_kv"),
-        "file_type": _get(reader, "general.file_type"),
-    }
-    if info["block_count"] is None or int(info["block_count"]) <= 0:
-        raise ValueError(f"TF-PLAN-003: bad layer count in {path}. File may be corrupt, re-download.")
-    info["block_count"] = int(info["block_count"])
-    if info["block_count"] > 512:
-        # Crafted GGUF DoS: per-layer list allocation (audit2).
-        raise ValueError("TF-PLAN-002: implausible block_count " + str(info["block_count"]) + " in GGUF header.")
-    if info["embedding_length"] is not None:
-        info["embedding_length"] = int(info["embedding_length"])
-    if info["context_length"] is not None:
-        info["context_length"] = int(info["context_length"])
-    if info.get("head_count") is not None:
-        info["head_count"] = int(info["head_count"])
-    if info.get("head_count_kv") is not None:
-        info["head_count_kv"] = int(info["head_count_kv"])
-    per_layer, overhead, source = _per_layer_gb(reader, info["block_count"], file_size_gb)
-    info["per_layer_gb"] = per_layer
-    info["overhead_gb"] = overhead
-    info["per_layer_source"] = source
-    with _CACHE_LOCK:
-        try:
-            cache = _load_cache()
-            cache[key] = {"size": p.stat().st_size, "mtime": p.stat().st_mtime, "info": info}
-            _save_cache(cache)
-        except Exception:
-            pass
-    return info
+    # Per-path single-flight lock prevents duplicate ~11s GGUFReader parses
+    # when prewarm and /api/fit hit the same uncached model concurrently.
+    with _path_lock(key):
+        with _CACHE_LOCK:
+            try:
+                st = p.stat()
+                entry = _load_cache().get(key)
+                if isinstance(entry, dict) and entry.get("size") == st.st_size and entry.get("mtime") == st.st_mtime:
+                    info = entry.get("info")
+                    if isinstance(info, dict) and info.get("block_count"):
+                        return info
+            except Exception:
+                pass
+        # Cache miss: parse with GGUFReader (slow, ~11s on the 3B) and store it.
+        reader = GGUFReader(str(p))
+        arch = _get(reader, "general.architecture")
+        arch = str(arch) if arch is not None else "llama"
+        file_size_gb = round(p.stat().st_size / 1024**3, 3)
+        info = {
+            "path": str(p),
+            "file_size_gb": file_size_gb,
+            "file_size_bytes": int(p.stat().st_size),
+            "architecture": arch,
+            "block_count": _get(reader, f"{arch}.block_count"),
+            "embedding_length": _get(reader, f"{arch}.embedding_length"),
+            "context_length": _get(reader, f"{arch}.context_length"),
+            "feed_forward_length": _get(reader, f"{arch}.feed_forward_length"),
+            "head_count": _get(reader, f"{arch}.attention.head_count"),
+            "head_count_kv": _get(reader, f"{arch}.attention.head_count_kv"),
+            "file_type": _get(reader, "general.file_type"),
+        }
+        if info["block_count"] is None or int(info["block_count"]) <= 0:
+            raise ValueError(f"TF-PLAN-003: bad layer count in {path}. File may be corrupt, re-download.")
+        info["block_count"] = int(info["block_count"])
+        if info["block_count"] > 512:
+            # Crafted GGUF DoS: per-layer list allocation (audit2).
+            raise ValueError("TF-PLAN-002: implausible block_count " + str(info["block_count"]) + " in GGUF header.")
+        if info["embedding_length"] is not None:
+            info["embedding_length"] = int(info["embedding_length"])
+        if info["context_length"] is not None:
+            info["context_length"] = int(info["context_length"])
+        if info.get("head_count") is not None:
+            info["head_count"] = int(info["head_count"])
+        if info.get("head_count_kv") is not None:
+            info["head_count_kv"] = int(info["head_count_kv"])
+        per_layer, overhead, source = _per_layer_gb(reader, info["block_count"], file_size_gb)
+        info["per_layer_gb"] = per_layer
+        info["overhead_gb"] = overhead
+        info["per_layer_source"] = source
+        with _CACHE_LOCK:
+            try:
+                cache = _load_cache()
+                cache[key] = {"size": p.stat().st_size, "mtime": p.stat().st_mtime, "info": info}
+                _save_cache(cache)
+            except Exception:
+                pass
+        return info
 
 if __name__ == "__main__":
     import sys, json

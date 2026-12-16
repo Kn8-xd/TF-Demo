@@ -10,13 +10,15 @@ must never reuse another phone's fields.
 """
 import json
 import os
-import subprocess, time, platform
+import subprocess, time, platform, threading
 from pathlib import Path
 import psutil
 from config_loader import load_config, get_adb_path
 from contracts.models import DeviceStatus
 
+# Hardware probe cache per serial (distinct from .tetherflow-phone-cache.json transport cache).
 _CACHE_FILE = ".tetherflow-phonecache.json"
+_CACHE_LOCK = threading.Lock()
 
 def _gb(b):
     return round(b / 1024**3, 2)
@@ -45,7 +47,6 @@ def probe_laptop(config=None):
     )
 
 def _pinned_serial(cfg=None):
-    import os
     env_s = os.environ.get("TETHERFLOW_SERIAL", "").strip()
     if env_s:
         return env_s
@@ -65,20 +66,22 @@ def _cache_path():
 
 def _load_phone_cache():
     try:
-        p = _cache_path()
-        if not p.exists():
-            return {}
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        with _CACHE_LOCK:
+            p = _cache_path()
+            if not p.exists():
+                return {}
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 def _save_phone_cache(cache):
     try:
-        p = _cache_path()
-        tmp = p.with_name(p.name + "." + str(os.getpid()) + ".tmp")
-        tmp.write_text(json.dumps(cache), encoding="utf-8")
-        os.replace(tmp, p)
+        with _CACHE_LOCK:
+            p = _cache_path()
+            tmp = p.with_name(p.name + "." + str(os.getpid()) + "." + str(threading.get_ident()) + ".tmp")
+            tmp.write_text(json.dumps(cache), encoding="utf-8")
+            os.replace(tmp, p)
     except Exception:
         pass
 
