@@ -154,4 +154,43 @@ finally:
     gpu_detect._cache["value"] = None
 ok("chunk (b) planner fixes: phone=None fit guard, GGUF + GPU single-flight")
 
+# 6. Chunk (c) backend fixes: unstarted chat_stream().close() releases _gen_lock,
+# chat_reply prefers completion_tokens, telemetry uses httpx pooling, dead opener removed.
+from fastapi.testclient import TestClient  # noqa: E402
+import backend.app as app_mod  # noqa: E402
+import backend.chat as chat_mod  # noqa: E402
+import backend.telemetry as tel_mod  # noqa: E402
+
+assert not hasattr(chat_mod, "_DIRECT_OPENER")
+orig_mock = chat_mod.is_mock
+orig_open = chat_mod._urlopen_local
+orig_stack = chat_mod._stack_model
+try:
+    chat_mod.is_mock = lambda: False
+    s = chat_mod.chat_stream("hi", 8, 0.0)
+    assert chat_mod._gen_lock.locked() is True
+    s.close()  # close WITHOUT ever calling next(s)!
+    assert chat_mod._gen_lock.locked() is False
+
+    chat_mod._stack_model = lambda: "14B"
+    class _ReplyResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def read(self):
+            return b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}'
+    chat_mod._urlopen_local = lambda _r, timeout=60: _ReplyResp()
+    rep = chat_mod.chat_reply("hi", 8, 0.0)
+    assert rep["tokens"] == 4, rep
+finally:
+    chat_mod.is_mock = orig_mock
+    chat_mod._urlopen_local = orig_open
+    chat_mod._stack_model = orig_stack
+
+with TestClient(app_mod.app):
+    _ = tel_mod._get_client()
+assert chat_mod._http_client is None and tel_mod._http_client is None
+ok("chunk (c) backend fixes: unstarted stream unlock, reply tokens, lifespan cleanup")
+
 print("test_batch4: ALL " + str(checks) + " PASS")

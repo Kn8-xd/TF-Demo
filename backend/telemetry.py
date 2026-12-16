@@ -20,6 +20,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend._util import call_quiet, is_mock  # noqa: E402
@@ -29,14 +31,50 @@ CACHE_TTL_S = 1.0
 _cache = {"value": None, "fetched_at": 0.0}
 _refresh_lock = threading.Lock()
 _ttft_lock = threading.Lock()
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_client_lock = threading.Lock()
+_http_client = None
 _ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _get_client():
+    global _http_client
+    with _client_lock:
+        if _http_client is None or _http_client.is_closed:
+            _http_client = httpx.Client(trust_env=False)
+        return _http_client
+
+
+def close_client():
+    global _http_client
+    with _client_lock:
+        if _http_client is not None:
+            try:
+                _http_client.close()
+            except Exception:
+                pass
+            _http_client = None
+
+
+class _TelResp:
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def read(self):
+        return self._body
 
 
 def _urlopen_local(url, timeout=1):
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(url, timeout=timeout)
-    return _DIRECT_OPENER.open(url, timeout=timeout)
+    r = _get_client().get(url, timeout=timeout)
+    return _TelResp(r.status_code, r.content)
 # Instant tok/s state (audit I5): previous cumulative sample per run.
 _prev_sample = {"run_id": None, "comp_tokens": None, "comp_seconds": None,
                 "rate": 0.0, "rate_at": 0.0}

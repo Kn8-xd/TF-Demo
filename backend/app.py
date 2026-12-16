@@ -8,6 +8,7 @@
 # TF-API-000 shape for unexpected errors, doctor/fit/devices caches,
 # job cleared on stop, plus /api/models, /api/preflight, /api/runs,
 # /api/reset.
+import contextlib
 import json
 import re
 import sys
@@ -49,9 +50,9 @@ def _prewarm_gguf_cache():
 
     def _warm():
         try:
+            from orchestrator import model_registry
             from planner.gguf_reader import read_gguf_info
-            models_dir = REPO_ROOT / _config()["paths"]["models_dir"]
-            for f in sorted(models_dir.glob("*.gguf")) if models_dir.is_dir() else []:
+            for f in call_quiet(model_registry.all_model_files, _config()):
                 try:
                     read_gguf_info(str(f))
                 except Exception:
@@ -63,8 +64,20 @@ def _prewarm_gguf_cache():
 
 
 _prewarm_gguf_cache()
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    try:
+        yield
+    finally:
+        chat.close_client()
+        telemetry.close_client()
+
+
 app = FastAPI(title="TetherFlow", version=VERSION,
-              docs_url=None, redoc_url=None, openapi_url=None)
+              docs_url=None, redoc_url=None, openapi_url=None,
+              lifespan=_lifespan)
 # Bind is 127.0.0.1 by launch command; this stops Host-header tricks
 # and (with the Origin check below) cross-origin form posts from any
 # website the presenter has open (audit I2).
@@ -519,11 +532,11 @@ def api_metrics():
 
 @app.get("/api/models")
 def api_models():
-    """Every GGUF in models/ + registered folders, size + fit (30s cache)."""
+    """Every GGUF in models/ + registered folders, size + fit (60s cache)."""
     def _list():
         from orchestrator import model_registry
         out = []
-        for f in model_registry.all_model_files(_config()):
+        for f in call_quiet(model_registry.all_model_files, _config()):
             entry = {"file": f.name, "folder": str(f.parent),
                      "size_gb": round(f.stat().st_size / 1024 ** 3, 2),
                      "size_bytes": f.stat().st_size}

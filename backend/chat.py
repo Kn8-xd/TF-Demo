@@ -4,7 +4,7 @@
 Accepts a single message or a full messages[] history (multi-turn:
 judges ask follow-ups). Checks the stack is up first (else 503
 TF-API-001). In mock mode returns a canned reply clearly marked mock.
-Stdlib urllib only.
+Uses pooled httpx for persistent loopback connections + fast stream abort.
 
 Audit fixes: timeouts scale with max_tokens (a 2048-token 14B reply
 at ~3 tok/s needs ~680s; the old flat 120s guaranteed failure),
@@ -38,7 +38,6 @@ _active_lock = threading.Lock()
 _active_cancel = None
 _client_lock = threading.Lock()
 _http_client = None
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
@@ -252,28 +251,57 @@ def _chat_reply_locked(message, max_tokens, temperature, messages):
         raise TFError("TF-API-005", "chat server reply had no content.",
                       "read the server log, then run: python tetherflow.py down, then up again.")
     usage = body.get("usage") or {}
-    tokens = usage.get("total_tokens")
+    tokens = usage.get("completion_tokens")
+    if tokens is None:
+        tokens = usage.get("total_tokens")
     if tokens is None:
         tokens = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
     return {"reply": reply, "tokens": int(tokens), "elapsed_ms": elapsed_ms}
 
 
+class _LockedStream:
+    """Release _gen_lock cleanly even if the stream is closed before iterating."""
+    def __init__(self, inner, release_lock):
+        self._inner = inner
+        self._release = release_lock
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._inner)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            self._inner.close()
+        finally:
+            if self._release:
+                self._release = False
+                try:
+                    _gen_lock.release()
+                except RuntimeError:
+                    pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 def chat_stream(message=None, max_tokens=256, temperature=0.7, messages=None):
     """Streaming chat. Yields {"token": str} per token, then a final
     {"done": True, "tokens": N, "elapsed_ms": M, "ttft_ms": T}.
-    Acquires _gen_lock eagerly BEFORE returning the generator so concurrent
+    Acquires _gen_lock eagerly BEFORE returning the iterator so concurrent
     requests get HTTP 409 instead of HTTP 200 SSE errors."""
-    if not is_mock():
+    locked = not is_mock()
+    if locked:
         _acquire_gen()
-
-    def _gen():
-        try:
-            yield from _chat_stream_locked(message, max_tokens, temperature, messages)
-        finally:
-            if not is_mock() and _gen_lock.locked():
-                _gen_lock.release()
-
-    return _gen()
+    return _LockedStream(_chat_stream_locked(message, max_tokens, temperature, messages), locked)
 
 
 def _chat_stream_locked(message, max_tokens, temperature, messages):
