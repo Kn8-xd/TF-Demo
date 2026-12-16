@@ -63,6 +63,7 @@ def main():
     server_port = state.get("server_port", config["ports"]["llama_server"])
     fails = 0
     stable_cycles = 0
+    last_agent_seq = None
     while True:
         # 2s while fresh, 5s once stable: halves adb/USB wakeups
         # during long generations (audit2 speed).
@@ -74,12 +75,16 @@ def main():
         if ok:
             try:
                 if state.get("phone_transport") == "agent":
-                    # No rpc-server process to pidof in agent mode; the
-                    # status heartbeat is the liveness signal. Report
-                    # only — never auto-restart (existing philosophy).
+                    # No rpc-server process to pidof in agent mode; accept
+                    # fresh timestamp OR advancing heartbeat_seq (covers
+                    # phone/laptop clock skew on offline phones).
                     status = adb.agent_status(config)
+                    seq = status.get("heartbeat_seq") if status else None
+                    seq_ok = (isinstance(seq, int) and last_agent_seq is not None and seq > last_agent_seq)
+                    if isinstance(seq, int):
+                        last_agent_seq = seq
                     if not (status and status.get("state") == "running"
-                            and adb.agent_status_fresh(status, max_age_ms=10000)):
+                            and (adb.agent_status_fresh(status, max_age_ms=10000) or seq_ok)):
                         ok = False
                 elif state.get("mode") not in ("laptop_only", "cpu_only"):
                     # Shell transport (also old state files with no

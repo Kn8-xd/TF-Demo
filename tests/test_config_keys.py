@@ -69,4 +69,11 @@ _expect_reject(BASE.replace('models_dir = "models"\n', ""), "3. missing models_d
 # 4. Relative remote_path rejected
 _expect_reject(BASE.replace('"/data/local/tmp/rpc-server"', '"data/local/tmp/rpc-server"'), "4. relative remote_path rejected")
 
-print("test_config_keys: 4/4 PASS")
+# 5. Missing [devices] section raises TF-CONFIG-001 (not bare KeyError)
+_expect_reject(BASE.replace("[devices]\nlaptop_headroom_gb = 1.5\nphone_headroom_gb = 1.0\n", ""), "5. missing [devices] rejected")
+
+# 6. Fallback [spec] defaults match tuned values (n_max=2, reserve_vram_gb=0.0)
+assert cfg["spec"]["n_max"] == 2 and cfg["spec"]["reserve_vram_gb"] == 0.0, cfg["spec"]
+print("6. tuned spec fallback defaults: PASS")
+
+print("test_config_keys: 6/6 PASS")

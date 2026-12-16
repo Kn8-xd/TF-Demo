@@ -16,14 +16,23 @@ def load_config(path="tetherflow.toml"):
         if port in seen_ports:
             raise ValueError(f"TF-CONFIG-001: ports {seen_ports[port]} and {key} both {port}. Fix: edit tetherflow.toml [ports].")
         seen_ports[port] = key
-    # Validate headrooms
-    if data["devices"]["laptop_headroom_gb"] < 0 or data["devices"]["phone_headroom_gb"] < 0:
+    # Validate headrooms & core sections (never bare KeyError on missing section).
+    devices = data.get("devices")
+    if not isinstance(devices, dict) or "laptop_headroom_gb" not in devices or "phone_headroom_gb" not in devices:
+        raise ValueError("TF-CONFIG-001: [devices] laptop_headroom_gb / phone_headroom_gb missing. Fix: edit tetherflow.toml [devices].")
+    if devices["laptop_headroom_gb"] < 0 or devices["phone_headroom_gb"] < 0:
         raise ValueError("TF-CONFIG-001: headroom cannot be negative. Fix: edit tetherflow.toml [devices].")
-    if not (256 <= data["planner"]["context_length"] <= 131072):
+    planner = data.get("planner")
+    if not isinstance(planner, dict) or "context_length" not in planner:
+        raise ValueError("TF-CONFIG-001: [planner] context_length missing. Fix: edit tetherflow.toml [planner].")
+    if not (256 <= planner["context_length"] <= 131072):
         raise ValueError("TF-CONFIG-001: context_length must be 256-131072. Fix: edit tetherflow.toml [planner].")
-    if not (0 < data["planner"].get("max_phone_share_pct", 50) <= 100):
+    if not (0 < planner.get("max_phone_share_pct", 50) <= 100):
         raise ValueError("TF-CONFIG-001: max_phone_share_pct must be 1-100. Fix: edit tetherflow.toml [planner].")
-    if data["phone"]["temp_warn_c"] >= data["phone"]["temp_max_c"]:
+    phone = data.get("phone")
+    if not isinstance(phone, dict) or "temp_warn_c" not in phone or "temp_max_c" not in phone:
+        raise ValueError("TF-CONFIG-001: [phone] temp_warn_c / temp_max_c missing. Fix: edit tetherflow.toml [phone].")
+    if phone["temp_warn_c"] >= phone["temp_max_c"]:
         raise ValueError("TF-CONFIG-001: temp_warn_c must be < temp_max_c. Fix: edit tetherflow.toml [phone].")
     # Validate required string keys (a typo here used to be a bare KeyError).
     def _need(section, key):
@@ -49,9 +58,9 @@ def load_config(path="tetherflow.toml"):
     spec = data.setdefault("spec", {})
     spec.setdefault("enabled", False)
     spec.setdefault("draft_model", "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
-    spec.setdefault("n_max", 3)
+    spec.setdefault("n_max", 2)
     spec.setdefault("p_min", 0.0)
-    spec.setdefault("reserve_vram_gb", 0.6)
+    spec.setdefault("reserve_vram_gb", 0.0)
     spec.setdefault("device", "CUDA0")
     if not isinstance(spec["enabled"], bool):
         raise ValueError("TF-CONFIG-001: [spec] enabled must be true or false. Fix: edit tetherflow.toml [spec].")

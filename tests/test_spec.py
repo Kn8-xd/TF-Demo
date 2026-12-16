@@ -68,4 +68,50 @@ try:
 except SystemExit:
     pass
 
+# first_model skips draft model when larger target models exist.
+from orchestrator import model_registry  # noqa: E402
+_orig_all = model_registry.all_model_files
+try:
+    model_registry.all_model_files = lambda cfg: [
+        Path("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"),
+        Path("models/Qwen2.5-3B-Instruct-Q4_K_M.gguf"),
+    ]
+    picked = cli.first_model()
+    ok(picked.name == "Qwen2.5-3B-Instruct-Q4_K_M.gguf", "first_model skips draft")
+finally:
+    model_registry.all_model_files = _orig_all
+
+# No-GPU laptop with --spec fails fast with TF-SPEC-002 (no CUDA0 crash).
+import planner.gpu_detect as gpu_detect  # noqa: E402
+_orig_mock = os.environ.get("TETHERFLOW_MOCK")
+_orig_fit = cli.fit_model
+_orig_res = cli.resolve_model
+_orig_draft = cli.resolve_draft_model
+_orig_gpu = gpu_detect.detect_gpu
+_orig_int = cli.model_integrity
+try:
+    os.environ["TETHERFLOW_MOCK"] = "0"
+    cli.resolve_model = lambda name: Path("models/Qwen2.5-3B-Instruct-Q4_K_M.gguf")
+    cli.resolve_draft_model = lambda cfg: Path("models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf")
+    cli.model_integrity = lambda p: (True, "ok")
+    no_gpu_plan = fit_model("models/Qwen2.5-3B-Instruct-Q4_K_M.gguf", cpu_only=True)
+    cli.fit_model = lambda *a, **kw: no_gpu_plan
+    gpu_detect.detect_gpu = lambda: {"gpu_available": False}
+    try:
+        cli._do_up(argparse.Namespace(model="3B", cpu_only=False, force_split=False,
+                                    no_phone=False, dry_run=False, tensor_split=None, spec=True))
+        raise AssertionError("no-GPU spec accepted")
+    except TFError as e:
+        ok(e.code == "TF-SPEC-002", "no-GPU spec raises TF-SPEC-002")
+finally:
+    if _orig_mock is None:
+        os.environ.pop("TETHERFLOW_MOCK", None)
+    else:
+        os.environ["TETHERFLOW_MOCK"] = _orig_mock
+    cli.fit_model = _orig_fit
+    cli.resolve_model = _orig_res
+    cli.resolve_draft_model = _orig_draft
+    gpu_detect.detect_gpu = _orig_gpu
+    cli.model_integrity = _orig_int
+
 print("test_spec: ALL " + str(checks) + " PASS")

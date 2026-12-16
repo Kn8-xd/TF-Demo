@@ -96,6 +96,46 @@ def run_adb(config, args, timeout=15):
     return out.stdout.strip()
 
 
+def device_issue(config):
+    """Return a TFError explaining why no usable single phone is ready, or
+    None when ready. Distinguishes unauthorized, offline, pinned-missing,
+    and multiple unpinned devices instead of a generic 'no device found'."""
+    out = run_adb(config, ["devices"])
+    attached = {}
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            attached[parts[0]] = parts[1]
+    pinned = _serial(config)
+    if pinned:
+        st = attached.get(pinned)
+        if st == "device":
+            return None
+        if st == "unauthorized":
+            return TFError("TF-ADB-001", "Pinned phone " + pinned + " is unauthorized.",
+                           "Unlock the phone and tap Allow on 'Allow USB debugging?', then retry.")
+        if st == "offline":
+            return TFError("TF-ADB-001", "Pinned phone " + pinned + " is offline.",
+                           "Replug the USB cable or toggle USB debugging off/on, then retry.")
+        return TFError("TF-ADB-001", "Pinned phone " + pinned + " not found (seen: " +
+                       (", ".join(attached) if attached else "none") + ").",
+                       "Check cable or update [phone] serial in tetherflow.toml.")
+    ready = [s for s, st in attached.items() if st == "device"]
+    if len(ready) > 1:
+        return TFError("TF-ADB-001", "Multiple phones attached (" + ", ".join(ready) + ") and no serial is pinned.",
+                       "Set [phone] serial in tetherflow.toml or TETHERFLOW_SERIAL to pick one.")
+    if len(ready) == 1:
+        return None
+    if any(st == "unauthorized" for st in attached.values()):
+        return TFError("TF-ADB-001", "Phone is unauthorized.",
+                       "Unlock the phone and tap Allow on 'Allow USB debugging?', then retry.")
+    if any(st == "offline" for st in attached.values()):
+        return TFError("TF-ADB-001", "Phone shows offline in adb.",
+                       "Replug the USB cable or toggle USB debugging off/on, then retry.")
+    return TFError("TF-ADB-001", "No device found. Check cable, USB Debugging ON, tap Allow on phone.",
+                   "Run: .\\platform-tools\\adb.exe devices")
+
+
 def device_present(config):
     """True if a usable phone is attached — the PINNED serial when one
     is set, not just any device (audit2 C3)."""
@@ -229,7 +269,7 @@ def start_rpc_server(config):
     shell(config, "chmod +x /data/local/tmp/start-rpc.sh")
     shell(config, "nohup /data/local/tmp/start-rpc.sh 127.0.0.1 "
           + str(config["ports"]["rpc_server"])
-          + " >/data/local/tmp/rpc-server.log 2>&1 &")
+          + " </dev/null >/data/local/tmp/rpc-server.log 2>&1 &")
     delay = 0.1
     pid = ""
     for _ in range(20):
@@ -405,12 +445,16 @@ def agent_stop(config):
           " -a " + AGENT_PACKAGE + ".STOP")
 
 
-def shell_bind_probe(config, port=50053):
-    """Can adb-shell bind a listening socket at all? True/False, or None
+def shell_bind_probe(config, port=None):
+    """Can adb-shell bind the configured RPC port? True/False, or None
     when the probe itself could not run. Doctor-only, and only when the
     stack is down: nc holding a port on a live stack would disturb it.
+    Probes the actual [ports] rpc_server port (18080) instead of a
+    5005x port that OxygenOS blocks while 18080 works.
     `timeout 2 nc -l` still running at the timeout (exit 124) = bind
     worked; exiting immediately = bind refused by the OS."""
+    if port is None:
+        port = int((config.get("ports") or {}).get("rpc_server", 18080))
     out = shell(config, "command -v toybox >/dev/null 2>&1 || "
                         "{ echo probe:missing; exit 0; }; "
                         "timeout 2 toybox nc -l -p " + str(port) +
