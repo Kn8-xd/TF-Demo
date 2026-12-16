@@ -9,7 +9,6 @@ import argparse
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import threading
@@ -395,8 +394,8 @@ def first_token(port, prompt="The capital of France is"):
     except urllib.error.HTTPError as e:
         raise TFError("TF-ORCH-009", "first-token probe got HTTP " + str(e.code) + " from the server.",
                       "read the server log, then run: python tetherflow.py down, then up again.")
-    except urllib.error.URLError as e:
-        raise TFError("TF-ORCH-009", "first-token probe could not reach the server: " + str(e.reason) + ".",
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise TFError("TF-ORCH-009", "first-token probe could not reach the server: " + str(getattr(e, "reason", e)) + ".",
                       "read the server log, then run: python tetherflow.py down, then up again.")
     except (json.JSONDecodeError, ValueError):
         raise TFError("TF-ORCH-009", "first-token probe got a bad reply from the server.",
@@ -515,7 +514,8 @@ def _spawn_watchdog(config, run_dir, old_pid=None):
     # save; reading it here used to find nothing (save_state had just
     # wiped it), so watchdogs multiplied every run.
     if old_pid:
-        pm.stop_named_process(old_pid, ["python.exe", "pythonw.exe"])
+        py_names = sorted({"python.exe", "pythonw.exe", Path(sys.executable).name})
+        pm.stop_named_process(old_pid, py_names)
     log_path = run_dir / "watchdog.log"
     log_file = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -1264,6 +1264,20 @@ def _do_up(args):
                 split_arg = ["--tensor-split", str(override[0]) + "," + str(override[1])]
                 phone_layers = int(round(override[0] * ngl))
                 gpu_layers = ngl - phone_layers
+                if use_phone and phone_layers <= 0:
+                    raise TFError("TF-ORCH-014", "--tensor-split gave 0 phone layers (-ngl " + str(ngl) + ").",
+                                  "increase the first fraction or drop --tensor-split.")
+                if use_phone and total_layers > 0:
+                    try:
+                        free_bytes = adb.phone_free_gb(config) * 1024 ** 3
+                        bytes_per_layer = model.stat().st_size / total_layers
+                        if bytes_per_layer * phone_layers > free_bytes * 0.8:
+                            raise TFError("TF-ORCH-013", "--tensor-split asks the phone for " +
+                                          str(phone_layers) + " layers, exceeding safe free RAM.",
+                                          "lower the phone fraction or close phone apps.")
+                    except TFError as e:
+                        if e.code == "TF-ORCH-013":
+                            raise
                 print("note: using --tensor-split override " + split_arg[1])
         exe = REPO_ROOT / "llama.cpp" / pm.llama_server_exe()
         if not exe.exists():
@@ -1869,10 +1883,21 @@ def do_doctor(args):
     def c_phone_binary():
         try:
             remote = config["phone"]["remote_path"]
-            if adb.phone_file_exists(config, remote):
-                return True, "present at " + remote, False
-            _local, binary, _libs = _local_android_binaries(config)
-            return False, "not on the phone (up will push it)", binary.exists()
+            _local, binary, libs = _local_android_binaries(config)
+            lib_glob = "libggml*.so" if all(p.name.startswith("libggml") for p in libs) and libs else "*.so"
+            probe = adb.shell(config, "test -f " + remote + " && echo yes || echo no; "
+                                      "ls /data/local/tmp/" + lib_glob + " 2>/dev/null | wc -l; "
+                                      "cat /data/local/tmp/.tf-build 2>/dev/null || echo none")
+            lines = probe.splitlines()
+            has_bin = bool(lines and lines[0].strip() == "yes")
+            try:
+                so_count = int(lines[1].strip()) if len(lines) > 1 else 0
+            except ValueError:
+                so_count = 0
+            stamp = lines[2].strip() if len(lines) > 2 else "none"
+            if has_bin and so_count == len(libs) and stamp == "b12887-2":
+                return True, "present at " + remote + " (" + str(so_count) + " libs)", False
+            return False, "not ready on phone (up will push/refresh)", binary.exists()
         except TFError as e:
             return False, e.message, False
 
@@ -1886,9 +1911,11 @@ def do_doctor(args):
         missing/old, AND the APK is absent from the repo — the one
         combination `up` cannot fix by itself."""
         try:
-            if not adb.device_present(config):
+            devs = adb.devices(config)
+            pinned = adb._serial(config)
+            if not devs or (pinned and pinned not in devs):
                 return True, "no phone attached; transport probed on up", True
-            serial = adb.phone_serial(config)
+            serial = pinned or devs[0]
             entry = _phone_cache_load().get(serial) or {}
             shell_bind = entry.get("shell_bind")
             if shell_bind not in ("ok", "blocked"):

@@ -41,4 +41,33 @@ if dirs_file.exists():
     assert all(Path(d).exists() for d in dirs), dirs
 ok("start.bat CRLF line endings + model-dirs clean")
 
+# 4. Chunk (a) orchestrator fixes: first_token handles TimeoutError -> TF-ORCH-009,
+# unused socket removed, model_registry.save_dirs uses PID/tid tmp, timeout 1 bind probe.
+from orchestrator import adb, cli, model_registry  # noqa: E402
+from orchestrator.errors import TFError  # noqa: E402
+import inspect, tempfile  # noqa: E402
+
+assert "socket" not in vars(cli)
+orig_open = cli._urlopen_local
+try:
+    cli._urlopen_local = lambda _r, timeout=60: (_ for _ in ()).throw(TimeoutError("slow prefill"))
+    try:
+        cli.first_token(18999)
+        raise AssertionError("expected TF-ORCH-009 on TimeoutError")
+    except TFError as e:
+        assert e.code == "TF-ORCH-009", e
+finally:
+    cli._urlopen_local = orig_open
+
+orig_reg = model_registry.REGISTRY_FILE
+with tempfile.TemporaryDirectory() as td:
+    model_registry.REGISTRY_FILE = Path(td) / "dirs.json"
+    try:
+        model_registry.save_dirs([td])
+        assert json.loads(model_registry.REGISTRY_FILE.read_text(encoding="utf-8"))["dirs"] == [td]
+    finally:
+        model_registry.REGISTRY_FILE = orig_reg
+assert "timeout 1 toybox nc" in inspect.getsource(adb.shell_bind_probe)
+ok("chunk (a) orchestrator fixes: first_token TimeoutError, atomic registry, timeout 1 probe")
+
 print("test_batch4: ALL " + str(checks) + " PASS")

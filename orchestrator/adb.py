@@ -452,13 +452,13 @@ def shell_bind_probe(config, port=None):
     stack is down: nc holding a port on a live stack would disturb it.
     Probes the actual [ports] rpc_server port (18080) instead of a
     5005x port that OxygenOS blocks while 18080 works.
-    `timeout 2 nc -l` still running at the timeout (exit 124) = bind
+    `timeout 1 nc -l` still running at the timeout (exit 124) = bind
     worked; exiting immediately = bind refused by the OS."""
     if port is None:
         port = int((config.get("ports") or {}).get("rpc_server", 18080))
     out = shell(config, "command -v toybox >/dev/null 2>&1 || "
                         "{ echo probe:missing; exit 0; }; "
-                        "timeout 2 toybox nc -l -p " + str(port) +
+                        "timeout 1 toybox nc -l -p " + str(port) +
                         " </dev/null >/dev/null 2>&1; echo probe:$?")
     for line in out.splitlines():
         if line.strip().startswith("probe:"):

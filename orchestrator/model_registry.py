@@ -9,6 +9,7 @@ files into the repo.
 """
 import json
 import os
+import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +37,8 @@ def load_dirs():
 
 
 def save_dirs(dirs):
-    tmp = REGISTRY_FILE.with_name(REGISTRY_FILE.name + ".tmp")
+    tmp = REGISTRY_FILE.with_name(
+        REGISTRY_FILE.name + "." + str(os.getpid()) + "." + str(threading.get_ident()) + ".tmp")
     tmp.write_text(json.dumps({"dirs": [str(d) for d in dirs]}, indent=2),
                    encoding="utf-8")
     tmp.replace(REGISTRY_FILE)
