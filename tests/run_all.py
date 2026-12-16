@@ -20,6 +20,7 @@ TESTS = [
     "tests/test_agent_transport.py",
     "tests/test_spec.py",
     "tests/test_watchdog.py",
+    "tests/test_calibration.py",
 ]
 
 failed = []

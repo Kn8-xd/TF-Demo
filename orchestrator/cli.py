@@ -25,6 +25,7 @@ from config_loader import load_config  # noqa: E402
 from orchestrator import adb, process_manager as pm  # noqa: E402
 from orchestrator.errors import TFError  # noqa: E402
 from orchestrator.transport import AdbForward  # noqa: E402
+from planner import calibration as cal  # noqa: E402
 from planner.fit_advisor import fit_model  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -447,6 +448,60 @@ def verify_phone_proof(config, phone_transport, phone_layers, expected_kb,
                       " MB for " + str(phone_layers) + " layers.",
                       fix)
     return proof_kb
+
+
+def _calibration_report(model_name=None, transport=None):
+    """Collect and print Phase A observe-only calibration state (never fails caller)."""
+    try:
+        if model_name and transport in cal.TRANSPORTS:
+            by_t = cal.summarize_model(model_name)
+            active = by_t[transport]
+            print("calibration (observe-only): " + model_name + " " + cal.format_entry_brief(active))
+            other = "agent" if transport == "shell" else "shell"
+            if by_t[other]["samples"] > 0:
+                print("calibration (other transport): " + model_name + " " + cal.format_entry_brief(by_t[other]))
+            return {"mode": "observe_only", "model": model_name, "active_transport": transport,
+                    "active": active, "by_transport": by_t}
+        if model_name:
+            by_t = cal.summarize_model(model_name)
+            parts = [cal.format_entry_brief(by_t[t]) for t in cal.TRANSPORTS]
+            print("calibration (observe-only): " + model_name + " " + "; ".join(parts))
+            return {"mode": "observe_only", "model": model_name, "by_transport": by_t}
+        entries = cal.summarize_all()
+        if not entries:
+            print("calibration (observe-only): none recorded yet.")
+            return {"mode": "observe_only", "entries": []}
+        parts = [e["model"] + " " + cal.format_entry_brief(e) for e in entries]
+        print("calibration (observe-only): " + "; ".join(parts))
+        return {"mode": "observe_only", "entries": entries}
+    except Exception:
+        return {"mode": "observe_only", "entries": []}
+
+
+def _dry_run_calibration(config, args, model_name, model, cpu_only, phone_layers, total_layers):
+    """Print Phase A calibration preview for --dry-run (never changes split decisions)."""
+    transport_pref = (getattr(args, "phone_transport", None)
+                      or config.get("phone", {}).get("transport", "auto")
+                      or "auto").lower()
+    fallback_bytes = model.stat().st_size if (model and Path(model).exists()) else None
+    pred_mb = cal.predict_phone_mb(
+        model, phone_layers, total_layers=total_layers, fallback_bytes=fallback_bytes
+    ) if (not cpu_only and phone_layers > 0) else 0.0
+    transports = [transport_pref] if transport_pref in cal.TRANSPORTS else list(cal.TRANSPORTS)
+    summary = {}
+    for t in transports:
+        st = cal.calibration_status(model_name, t)
+        summary[t] = st
+        est_txt = ""
+        if not cpu_only and phone_layers > 0 and pred_mb > 0:
+            would_mb = round(pred_mb * st["factor"], 1)
+            est_txt = ("; " + str(phone_layers) + " phone layers: "
+                       + str(pred_mb) + " MB -> " + str(would_mb) + " MB")
+        print("dry-run: calibration " + cal.format_entry_brief(st) + est_txt
+              + " (Phase A observe-only: split unchanged).")
+    if cpu_only or phone_layers == 0:
+        print("dry-run: calibration phone layers=0 (Phase A observe-only: split unchanged).")
+    return summary, pred_mb
 
 
 def _spawn_watchdog(config, run_dir, old_pid=None):
@@ -952,6 +1007,7 @@ def _do_up(args):
                       "Re-download the exact file; do not rename a partial download.")
     if getattr(args, "dry_run", False):
         if cpu_only:
+            ph = 0
             print("dry-run: cpu-only, -ngl 0, all " + str(plan["total_layers"]) + " layers on laptop CPU.")
         elif plan["fit"] == "fits_laptop" and not getattr(args, "force_split", False):
             ph, gp, cp, ng, sp = execution_split(
@@ -966,9 +1022,12 @@ def _do_up(args):
             print("dry-run: spec on, draft " + draft_path.name +
                   " pinned to " + str(config.get("spec", {}).get("device", "CUDA0")) +
                   ", n-max " + str(config.get("spec", {}).get("n_max", 3)) + ".")
+        cal_summary, pred_mb = _dry_run_calibration(
+            config, args, model_name, model, cpu_only, ph, plan["total_layers"])
         print("dry-run: nothing started, phone untouched.")
         return {"status": "dry_run", "model": model_name, "fit": plan["fit"],
-                "total_layers": plan["total_layers"], "assignments": plan.get("assignments", [])}
+                "total_layers": plan["total_layers"], "assignments": plan.get("assignments", []),
+                "predicted_phone_mb": pred_mb, "calibration": cal_summary}
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
@@ -1188,9 +1247,24 @@ def _do_up(args):
         # the delta to land instead of reading once and failing a
         # healthy split.
         proof_kb = 0
+        predicted_phone_mb = 0.0
         if use_phone:
             proof_kb = verify_phone_proof(
                 config, phone_transport, phone_layers, expected_proof_kb, elapsed_fn=_t)
+            if phone_layers > 0:
+                predicted_phone_mb = cal.predict_phone_mb(
+                    model, phone_layers, total_layers=total_layers,
+                    fallback_bytes=model.stat().st_size)
+                actual_phone_mb = round(proof_kb / 1024.0, 1) if proof_kb > 0 else 0.0
+                if not _any_mock and proof_kb > 0:
+                    if cal.record_run(model_name, phone_transport, phone_layers,
+                                      predicted_phone_mb, actual_phone_mb):
+                        cal_st = cal.calibration_status(model_name, phone_transport)
+                        print("calibration [" + phone_transport + "]: recorded " +
+                              str(predicted_phone_mb) + " MB predicted vs " +
+                              str(actual_phone_mb) + " MB actual (" + str(phone_layers) +
+                              " layers, " + str(cal_st["samples"]) + "/" +
+                              str(cal_st["min_runs"]) + " runs, observe-only).")
         assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
         _save_run_json(run_dir, {
             "model": model_name,
@@ -1203,6 +1277,7 @@ def _do_up(args):
             "server_args": server_args,
             "phone_layers": phone_layers,
             "expected_proof_kb": expected_proof_kb,
+            "predicted_phone_mb": predicted_phone_mb,
             "model_size_gb": round(size_gb, 3),
             "first_tokens": tokens,
             "phone_vm_rss_kb": proof_kb,
@@ -1407,18 +1482,22 @@ def do_status(args):
         if _start_lock_alive() or (llama_pid and pm.pid_alive(llama_pid)):
             # Distinct from down: reporting down invited a second Start (C1).
             print("status: starting (model " + str(state.get("model", "?")) + ").")
+            cal_info = _calibration_report(state.get("model"), state.get("phone_transport"))
             return {"status": "starting", "model": state.get("model"),
-                    "started": state.get("started")}
+                    "started": state.get("started"), "calibration": cal_info}
         print("status: failed (stale starting state) - model " + str(state.get("model", "?")) + " since " + str(state.get("started", "?")))
+        cal_info = _calibration_report(state.get("model"), state.get("phone_transport"))
         return {"status": "failed", "reason": "stale starting state (start process died)",
                 "model": state.get("model"), "started": state.get("started"),
                 "server_port": state.get("server_port", config["ports"]["llama_server"]),
                 "llama_pid": llama_pid, "llama_alive": False,
                 "port_listening": False, "health_ok": False,
-                "phone_rpc_pid": None, "phone_log_last_line": None}
+                "phone_rpc_pid": None, "phone_log_last_line": None,
+                "calibration": cal_info}
     if not state or state.get("status") != "up":
         print("status: down (no state file).")
-        return {"status": "down", "reason": "no state file"}
+        cal_info = _calibration_report()
+        return {"status": "down", "reason": "no state file", "calibration": cal_info}
     server_port = state.get("server_port", config["ports"]["llama_server"])
     llama_pid = state.get("llama_pid")
     alive = pm.pid_alive(llama_pid) if llama_pid else False
@@ -1433,11 +1512,13 @@ def do_status(args):
         print("llama-server PID " + str(llama_pid) + ": NOT RUNNING (stale state)")
         print("port :" + str(server_port) + ": " + ("listening" if port_listening else "free"))
         print("health: NOT OK")
+        cal_info = _calibration_report(state.get("model"), state.get("phone_transport"))
         return {"status": "failed", "reason": "stale state: llama-server not running and health check failed",
                 "model": state.get("model"), "started": state.get("started"),
                 "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
                 "port_listening": port_listening, "health_ok": health_ok,
-                "phone_rpc_pid": None, "phone_log_last_line": None}
+                "phone_rpc_pid": None, "phone_log_last_line": None,
+                "calibration": cal_info}
     print("status: up since " + str(state.get("started", "?")) + " - model " + str(state.get("model", "?")))
     print("llama-server PID " + str(llama_pid) + ": " + ("running" if alive else "NOT RUNNING (stale state)"))
     print("port :" + str(server_port) + ": " + ("listening" if port_listening else "free"))
@@ -1484,6 +1565,7 @@ def do_status(args):
                     print("phone log (last line): " + phone_log_last)
     except TFError:
         pass
+    cal_info = _calibration_report(state.get("model"), phone_transport)
     return {"status": "up", "mode": state.get("mode"), "model": state.get("model"), "started": state.get("started"),
             "server_port": server_port, "llama_pid": llama_pid, "llama_alive": alive,
             "port_listening": port_listening, "health_ok": health_ok,
@@ -1492,6 +1574,7 @@ def do_status(args):
             "agent_proof_mb": agent_proof_mb,
             "phone_rpc_pid": rpc_pid, "phone_log_last_line": phone_log_last,
             "watchdog_alert": watchdog_alert,
+            "calibration": cal_info,
             # P1-1c: telemetry needs run_dir to find run.json. The state file
             # has it, but do_status never passed it through, so telemetry's
             # run_dir was always None and it always fell back to do_fit.
@@ -1786,12 +1869,14 @@ def do_doctor(args):
         results.append((name, "WARN" if warn else ("PASS" if ok else "FAIL"), detail))
     for name, status, detail in results:
         print(status + "  " + name + ": " + detail)
+    checked_model = _model_cache["value"][0].name if "value" in _model_cache else None
+    cal_info = _calibration_report(checked_model)
     fails = sum(1 for _n, s, _d in results if s == "FAIL")
     warns = sum(1 for _n, s, _d in results if s == "WARN")
     print("doctor: " + str(len(results) - fails - warns) + "/" + str(len(results)) + " PASS" + (", " + str(warns) + " WARN" if warns else ""))
     return {"checks": [{"name": n, "status": s, "detail": d} for n, s, d in results],
             "passed": len(results) - fails - warns, "failed": fails, "warned": warns,
-            "total": len(results)}
+            "total": len(results), "calibration": cal_info}
 
 
 def cmd_doctor(args):
