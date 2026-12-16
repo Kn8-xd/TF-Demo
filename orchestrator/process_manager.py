@@ -28,10 +28,10 @@ def fit_params_exe():
     return "llama-fit-params.exe" if sys.platform.startswith("win") else "llama-fit-params"
 
 
-def port_in_use(port):
+def port_in_use(port, timeout=1):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.settimeout(1)
+        s.settimeout(timeout)
         return s.connect_ex(("127.0.0.1", port)) == 0
     finally:
         s.close()

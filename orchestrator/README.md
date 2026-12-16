@@ -38,8 +38,13 @@ python tetherflow.py bench [--max-tokens 128]
 - `transport.py` — `AdbForward`: `ensure()` / `is_live()` / `remove()`.
 - `process_manager.py` — PID state file (`.tetherflow-state.json`),
   `taskkill /T`, per-run log dirs (`logs/YYYYMMDD-HHMMSS/`).
-- `watchdog.py` — polls `/health` every 2 s; 3 fails → reports and exits
-  (it never restarts anything — that is Module 7).
+- `watchdog.py` — polls `/health` + phone RPC (2s fresh -> 5s stable); if
+  phone RPC dies in split mode (shell or agent), attempts one full-stack
+  recovery (stops `llama-server`, restarts phone RPC on configured port,
+  re-verifies `adb forward` + TCP, restarts `llama-server` with saved args,
+  checks `/health`, first token, and phone weight proof). Never retries
+  recovery in a loop, never restarts pure `llama-server` crashes, and
+  never fights `down`.
 - `errors.py` — `TFError`, every error a `TF-ORCH-NNN` code + fix.
 - `start-rpc.sh` — phone-side launcher: sets `LD_LIBRARY_PATH` and
   starts rpc-server (arguments pass through).

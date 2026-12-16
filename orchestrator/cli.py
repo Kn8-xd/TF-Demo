@@ -351,9 +351,11 @@ def _diagnose_unhealthy(config, server_port, rpc_port, llama_pid):
         return "could not probe the phone (unplugged?)"
 
 
-def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
+def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None, abort_fn=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if abort_fn and abort_fn():
+            return False
         # Crash during load must fail in seconds, not after the full
         # 60-125s timeout (audit2 C2).
         if llama_pid and not pm.pid_alive(llama_pid):
@@ -371,6 +373,8 @@ def wait_health(port, timeout, config=None, rpc_port=None, llama_pid=None):
         # P1-3: poll every 0.5s instead of 1s. The deadline is unchanged,
         # so this only notices a healthy server sooner (~0.5s per up).
         time.sleep(0.5)
+    if abort_fn and abort_fn():
+        return False
     stage = ""
     if config is not None and llama_pid is not None:
         stage = " Hung stage: " + _diagnose_unhealthy(config, port, rpc_port or config["ports"]["rpc_server"], llama_pid) + "."
@@ -400,16 +404,49 @@ def first_token(port, prompt="The capital of France is"):
 
 
 def _rpc_port_answers(port):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.settimeout(2)
-        return s.connect_ex(("127.0.0.1", port)) == 0
-    finally:
-        s.close()
+    return pm.port_in_use(port, timeout=2)
 
 
 def _save_run_json(run_dir, record):
     (run_dir / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+
+def verify_phone_proof(config, phone_transport, phone_layers, expected_kb,
+                       abort_fn=None, elapsed_fn=None):
+    """Verify the phone process holds >=50% of expected model weight RSS.
+    Returns proof_kb (or None when aborted via abort_fn); raises TF-ORCH-016 on failure."""
+    if abort_fn and abort_fn():
+        return None
+    proof_kb = adb.phone_proof_rss_kb(config, phone_transport)
+    if phone_transport == "agent":
+        deadline = time.time() + 6
+        while proof_kb < expected_kb * 0.5 and time.time() < deadline:
+            if abort_fn and abort_fn():
+                return None
+            time.sleep(0.5)
+            if abort_fn and abort_fn():
+                return None
+            proof_kb = max(proof_kb,
+                           adb.phone_proof_rss_kb(config, phone_transport))
+    if abort_fn and abort_fn():
+        return None
+    if proof_kb > 0:
+        suffix = " [" + elapsed_fn() + "]" if elapsed_fn else ""
+        print("proof: phone holds " + str(round(proof_kb / 1024, 1)) +
+              " MB of model weights (" + str(phone_transport) + ")." + suffix)
+    if phone_layers > 0 and proof_kb < expected_kb * 0.5:
+        # READY with no phone proof = the demo claim unverified
+        # (audit2 H7). Fail loud, with the numbers.
+        fix = ("check the TetherFlow Agent app still says running, then down + up."
+               if phone_transport == "agent" else
+               "check /data/local/tmp/rpc-server.log on the phone, then down + up.")
+        raise TFError("TF-ORCH-016",
+                      "phone proof too small (" + str(phone_transport) + "): holds " +
+                      str(round(proof_kb / 1024, 1)) +
+                      " MB, expected ~" + str(round(expected_kb / 1024, 1)) +
+                      " MB for " + str(phone_layers) + " layers.",
+                      fix)
+    return proof_kb
 
 
 def _spawn_watchdog(config, run_dir, old_pid=None):
@@ -1112,6 +1149,9 @@ def _do_up(args):
                   " layers. split " + str(split_arg) + " [" + _t() + "]")
         else:
             print("starting llama-server: -ngl " + str(ngl) + " (laptop only) [" + _t() + "].")
+        size_gb = model.stat().st_size / 1024 ** 3
+        expected_proof_kb = (int(model.stat().st_size / total_layers * phone_layers / 1024)
+                             if (use_phone and total_layers) else 0)
         log_path = run_dir / "llama-server.log"
         llama_pid = pm.start_llama_server(exe, server_args, log_path)
         # Record the starting stack immediately: if anything below fails,
@@ -1128,12 +1168,15 @@ def _do_up(args):
             "spec": spec_on,
             "draft_model": draft_path.name if draft_path else None,
             "server_port": server_port,
+            "server_args": server_args,
+            "phone_layers": phone_layers,
+            "expected_proof_kb": expected_proof_kb,
+            "model_size_gb": round(size_gb, 3),
             "watchdog_pid": old_watchdog_pid,
             "wake_prior": wake_prior,
             "started": time.strftime("%Y-%m-%d %H:%M:%S"),
         })
         saved_starting = True
-        size_gb = model.stat().st_size / 1024 ** 3
         timeout = max(60, int(size_gb * 15))
         wait_health(server_port, timeout, config=config, rpc_port=rpc_port, llama_pid=llama_pid)
         print("llama-server healthy on :" + str(server_port) + " [" + _t() + "]")
@@ -1146,29 +1189,8 @@ def _do_up(args):
         # healthy split.
         proof_kb = 0
         if use_phone:
-            expected_kb = int(model.stat().st_size / total_layers * phone_layers / 1024) if total_layers else 0
-            proof_kb = adb.phone_proof_rss_kb(config, phone_transport)
-            if phone_transport == "agent":
-                deadline = time.time() + 6
-                while proof_kb < expected_kb * 0.5 and time.time() < deadline:
-                    time.sleep(0.5)
-                    proof_kb = max(proof_kb,
-                                   adb.phone_proof_rss_kb(config, phone_transport))
-            if proof_kb > 0:
-                print("proof: phone holds " + str(round(proof_kb / 1024, 1)) +
-                      " MB of model weights (" + str(phone_transport) + "). [" + _t() + "]")
-            if phone_layers > 0 and proof_kb < expected_kb * 0.5:
-                # READY with no phone proof = the demo claim unverified
-                # (audit2 H7). Fail loud, with the numbers.
-                fix = ("check the TetherFlow Agent app still says running, then down + up."
-                       if phone_transport == "agent" else
-                       "check /data/local/tmp/rpc-server.log on the phone, then down + up.")
-                raise TFError("TF-ORCH-016",
-                              "phone proof too small (" + str(phone_transport) + "): holds " +
-                              str(round(proof_kb / 1024, 1)) +
-                              " MB, expected ~" + str(round(expected_kb / 1024, 1)) +
-                              " MB for " + str(phone_layers) + " layers.",
-                              fix)
+            proof_kb = verify_phone_proof(
+                config, phone_transport, phone_layers, expected_proof_kb, elapsed_fn=_t)
         assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
         _save_run_json(run_dir, {
             "model": model_name,
@@ -1178,6 +1200,10 @@ def _do_up(args):
             "assignments": assignments,
             "ngl": ngl,
             "tensor_split": split_arg,
+            "server_args": server_args,
+            "phone_layers": phone_layers,
+            "expected_proof_kb": expected_proof_kb,
+            "model_size_gb": round(size_gb, 3),
             "first_tokens": tokens,
             "phone_vm_rss_kb": proof_kb,
             "phone_transport": phone_transport,
@@ -1209,6 +1235,10 @@ def _do_up(args):
             "spec": spec_on,
             "draft_model": draft_path.name if draft_path else None,
             "server_port": server_port,
+            "server_args": server_args,
+            "phone_layers": phone_layers,
+            "expected_proof_kb": expected_proof_kb,
+            "model_size_gb": round(size_gb, 3),
             "watchdog_pid": watchdog_pid,
             "wake_prior": wake_prior,
             "started": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1292,6 +1322,9 @@ def _do_down(args):
     state = pm.load_state()
     server_port = config["ports"]["llama_server"]
     rpc_port = config["ports"]["rpc_server"]
+    # Stop the watchdog before killing servers so it never races shutdown.
+    if state and state.get("watchdog_pid"):
+        pm.stop_named_process(state["watchdog_pid"], ["python.exe", "pythonw.exe"])
     if args.force:
         print("down --force: killing every llama-server by image name.")
         pm.stop_llama_servers_by_image()
@@ -1325,8 +1358,6 @@ def _do_down(args):
         print("adb forward: " + fwd.remove())
     except TFError as e:
         print("warn: could not remove adb forward (" + e.message + "). Continuing cleanup.")
-    if state and state.get("watchdog_pid"):
-        pm.stop_named_process(state["watchdog_pid"], ["python.exe", "pythonw.exe"])
     if state and state.get("wake_prior") is not None:
         _wake_lock_restore(config, state["wake_prior"])
     for _ in range(10):
