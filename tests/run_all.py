@@ -23,6 +23,7 @@ TESTS = [
     "tests/test_calibration.py",
     "tests/test_batch1.py",
     "tests/test_batch2.py",
+    "tests/test_batch3.py",
 ]
 
 failed = []

@@ -50,13 +50,10 @@ def _lock_held():
     """True when an active up/down holds .tetherflow-stack.lock."""
     if not LOCK_PATH.exists():
         return False
-    try:
-        owner = int(LOCK_PATH.read_text(encoding="utf-8").strip())
-        return bool(owner and pm.pid_alive(owner))
-    except OSError:
-        return False
-    except ValueError:
-        return True
+    owner = cli._read_lock_owner(LOCK_PATH, wait_fresh=False)
+    if owner is None:
+        return True  # freshly created empty lock or mid-write
+    return bool(pm.pid_alive(owner))
 
 
 def _down_or_changed(expected_run_dir):
@@ -392,6 +389,7 @@ def main():
     stable_cycles = 0
     recovery_attempted = False
     last_agent_seq = None
+    last_reason = None
     while True:
         # 2s while fresh, 5s once stable: halves adb/USB wakeups
         # during long generations (audit2 speed).
@@ -401,7 +399,9 @@ def main():
             return 0
         if _lock_held():
             continue
-        llama_ok = _llama_alive(state, server_port)
+        llama_pid = state.get("llama_pid")
+        llama_proc_ok = not llama_pid or pm.pid_alive(llama_pid)
+        llama_ok = llama_proc_ok and _healthy(server_port)
         split_mode = state.get("mode") not in ("laptop_only", "cpu_only")
         rpc_ok = True
         if split_mode:
@@ -414,8 +414,15 @@ def main():
                 rpc_ok = False
         if llama_ok and rpc_ok:
             fails = 0
+            last_reason = None
             stable_cycles += 1
             continue
+        if not rpc_ok:
+            last_reason = "phone RPC server stopped responding (" + str(state.get("phone_transport") or "shell") + ")"
+        elif not llama_proc_ok:
+            last_reason = "llama-server process exited unexpectedly"
+        else:
+            last_reason = "llama-server /health stopped responding"
         # Phone RPC death triggers at most ONE full-stack recovery (shell or agent).
         # Pure llama-server death while RPC is fine never restarts llama-server.
         if split_mode and not rpc_ok and not recovery_attempted:
@@ -425,11 +432,14 @@ def main():
                 if new_seq is not None:
                     last_agent_seq = new_seq
                 fails = 0
+                last_reason = None
                 stable_cycles = 0
                 continue
             if outcome == "aborted":
                 if _down_or_changed(expected_run_dir):
                     return 0
+            elif outcome == "unplugged":
+                last_reason = "phone disconnected over USB/ADB during split run"
             elif outcome == "failed":
                 recovery_attempted = True
                 return 1
@@ -437,7 +447,7 @@ def main():
         if fails >= 3:
             if _down_or_changed(expected_run_dir):
                 return 0
-            _write_alert(server_port)
+            _write_alert(server_port, (last_reason + ". Run down, then up.") if last_reason else None)
             return 1
     return 0
 

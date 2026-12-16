@@ -113,6 +113,8 @@ def stop_or_reset(force=False, on_done=None):
     """Serialized Stop / Reset against start_job so stop cannot check
     status before a racing start launches do_up. Raises TFError on lock
     conflict (including TF-ORCH-015 during force reset)."""
+    from backend import chat
+    chat.cancel_generation()
     with _lifecycle_lock:
         with _lock:
             if _job and _job.get("status") == "starting":

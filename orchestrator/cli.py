@@ -624,12 +624,12 @@ def _wait_agent_running(config, timeout_s):
         time.sleep(0.5)
 
 
-def _reusable_agent(config):
+def _reusable_agent(config, status=None):
     """Status dict when an agent is already running (started manually or
-    left by a previous run), else None. One read when nothing runs, so
-    shell phones pay ~nothing; only a running-but-maybe-stale status
-    waits for a heartbeat tick to prove it is not a leftover file."""
-    status = adb.agent_status(config)
+    left by a previous run), else None. Accepts pre-fetched status so
+    auto-mode avoids reading agent-status.txt twice."""
+    if status is None:
+        status = adb.agent_status(config)
     if not status or status.get("state") != "running":
         return None
     _expected_port = (config.get("ports") or {}).get("rpc_server")
@@ -756,20 +756,20 @@ def _phone_setup(config, transport_pref="auto"):
         serial = ""
     cache_entry = _phone_cache_load().get(serial) or {}
 
-    # Reuse a running agent first (auto/agent): fastest honest path,
-    # and it is already holding the port.
+    # Reuse a running agent first (auto/agent): read status once so non-matching
+    # leftover agents are stopped without repeating the ADB shell read.
     if pref in ("auto", "agent"):
-        status = _reusable_agent(config)
+        agent_st = adb.agent_status(config)
+        status = _reusable_agent(config, status=agent_st)
         if status is not None:
             print("agent already running on the phone (PID " +
                   str(status.get("pid")) + ", host " + str(status.get("host")) + ").")
             return _agent_result(status, reused=True)
         # If an incompatible/stale-build agent still holds our RPC port, stop it
         # before shell tries to bind (otherwise EADDRINUSE poisons shell_bind).
-        stale_agent = adb.agent_status(config)
         exp_port = (config.get("ports") or {}).get("rpc_server")
-        if (stale_agent and stale_agent.get("state") == "running"
-                and stale_agent.get("port") in (None, exp_port)):
+        if (agent_st and agent_st.get("state") == "running"
+                and agent_st.get("port") in (None, exp_port)):
             try:
                 adb.agent_stop(config)
                 time.sleep(0.5)

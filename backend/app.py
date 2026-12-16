@@ -72,6 +72,16 @@ app.add_middleware(TrustedHostMiddleware,
                    allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
 
+MAX_BODY_BYTES = 512 * 1024
+
+
+def _backend_port():
+    try:
+        return int((_config().get("ports") or {}).get("backend", 8000))
+    except Exception:
+        return 8000
+
+
 @app.middleware("http")
 async def _origin_guard(request: Request, call_next):
     # Exact origin match. Prefix matching let http://127.0.0.1.evil.com
@@ -82,23 +92,35 @@ async def _origin_guard(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin:
             from urllib.parse import urlparse
+            port = _backend_port()
             parsed = urlparse(origin)
             ok = (parsed.scheme == "http"
                   and parsed.hostname in ("127.0.0.1", "localhost")
-                  and parsed.port in (None, 8000))
+                  and parsed.port in (None, port))
             if not ok:
                 return JSONResponse(status_code=403, content={
                     "error": "TF-API-006",
                     "message": "cross-origin request refused.",
-                    "fix": "use the TetherFlow dashboard on 127.0.0.1:8000.",
+                    "fix": "use the TetherFlow dashboard on 127.0.0.1:" + str(port) + ".",
                 })
-        # Body size cap: a 500MB JSON body must not spike RAM on a
-        # RAM-starved demo laptop (audit2).
+        # Body size cap: enforce on both Content-Length and chunked bodies so
+        # a huge POST never spikes RAM on a memory-constrained demo laptop.
         length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > 512 * 1024:
+        if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
             return JSONResponse(status_code=413, content={
                 "error": "TF-API-009", "message": "request body too large.",
                 "fix": "keep chat history and prompts reasonable."})
+        if not (length and length.isdigit()):
+            chunks = []
+            seen = 0
+            async for chunk in request.stream():
+                seen += len(chunk)
+                if seen > MAX_BODY_BYTES:
+                    return JSONResponse(status_code=413, content={
+                        "error": "TF-API-009", "message": "request body too large.",
+                        "fix": "keep chat history and prompts reasonable."})
+                chunks.append(chunk)
+            request._body = b"".join(chunks)
     return await call_next(request)
 
 
@@ -465,6 +487,12 @@ def api_chat_stream(req: ChatRequest):
                 pass
 
     return StreamingResponse(_sse(), media_type="text/event-stream")
+
+
+@app.post("/api/chat/stop")
+def api_chat_stop():
+    """Force-close the active llama-server HTTP connection to abort generation."""
+    return {"stopped": chat.cancel_generation()}
 
 
 @app.post("/api/free-ram")

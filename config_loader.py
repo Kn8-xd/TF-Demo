@@ -30,6 +30,8 @@ def load_config(path="tetherflow.toml"):
         if port in seen_ports:
             raise ValueError(f"TF-CONFIG-001: ports {seen_ports[port]} and {key} both {port}. Fix: edit tetherflow.toml [ports].")
         seen_ports[port] = key
+    if "backend" not in ports and 8000 not in seen_ports:
+        ports["backend"] = 8000
     # Validate headrooms & core sections (never bare KeyError on missing section).
     devices = data.get("devices")
     if not isinstance(devices, dict) or "laptop_headroom_gb" not in devices or "phone_headroom_gb" not in devices:

@@ -171,12 +171,13 @@ def _probe_memavail(adb, serial=""):
 
 
 def _phone_status(serial, entry, avail_kb, head, min_free,
-                  temperature_c=None, battery_pct=None, charging=None):
+                  temperature_c=None, battery_pct=None, charging=None,
+                  extra_warnings=None):
     total_kb = int(entry["total_kb"])
     total = round(total_kb / 1024**2, 2)
     free = round(avail_kb / 1024**2, 2)
     usable = round(max(0.0, free - head), 2)
-    warnings = []
+    warnings = list(extra_warnings or [])
     if free < min_free:
         warnings.append(f"Phone free RAM low ({free}GB < min {min_free}GB) - close phone apps before running")
     android_ver = entry.get("android_ver", "")
@@ -214,12 +215,16 @@ def probe_phone(config=None):
         r = subprocess.run([str(adb), "devices"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
     except FileNotFoundError:
         raise RuntimeError("TF-ADB-001: adb not found. Check platform-tools/adb.exe exists. Re-extract platform-tools.")
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip() or ("exit " + str(r.returncode))
+        raise RuntimeError("TF-ADB-001: adb devices failed (" + detail + ").")
     raw_lines = [l.strip() for l in r.stdout.splitlines()[1:] if l.strip()]
     attached = {}
     for l in raw_lines:
         parts = l.split()
         if len(parts) >= 2:
             attached[parts[0]] = parts[1]
+    extra_warnings = []
     if pinned:
         state = attached.get(pinned)
         if state == "unauthorized":
@@ -233,6 +238,8 @@ def probe_phone(config=None):
         ready = [s for s, st in attached.items() if st == "device"]
         if not ready:
             raise RuntimeError("TF-ADB-001: No device found. Check cable, USB Debugging ON, tap Allow on phone. Run: .\\platform-tools\\adb.exe devices")
+        if len(ready) > 1:
+            extra_warnings.append("Multiple phones attached (" + str(len(ready)) + "); pin [phone] serial in tetherflow.toml")
         serial = ready[0]
     # P0-2: static fields are cached per serial. On a hit, only MemAvailable
     # is re-probed (free RAM changes; the rest does not).
@@ -240,7 +247,7 @@ def probe_phone(config=None):
     entry = cache.get(serial) if isinstance(cache, dict) else None
     if isinstance(entry, dict) and entry.get("model") and entry.get("total_kb"):
         avail_kb, temp, pct, charging = _probe_memavail(adb, serial=serial)
-        return _phone_status(serial, entry, avail_kb, head, min_free, temp, pct, charging)
+        return _phone_status(serial, entry, avail_kb, head, min_free, temp, pct, charging, extra_warnings)
     # P0-1: one combined call for every field.
     fields = _probe_phone_combined(adb, serial=serial)
     entry = {
@@ -253,7 +260,7 @@ def probe_phone(config=None):
     except Exception:
         pass
     return _phone_status(serial, entry, fields["avail_kb"], head, min_free,
-                         fields["temperature_c"], fields["battery_pct"], fields["charging"])
+                         fields["temperature_c"], fields["battery_pct"], fields["charging"], extra_warnings)
 
 if __name__ == "__main__":
     import json
