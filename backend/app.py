@@ -279,8 +279,12 @@ _status_cache = {"value": None, "fetched_at": 0.0}
 @app.get("/api/status")
 def api_status():
     now = time.time()
+    job = jobs.get_job()
     cached = _status_cache["value"]
-    if cached is not None and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S:
+    # Never serve a cached "starting" snapshot once the job transitioned
+    # (or at all — starting state is just a tiny local file read).
+    stale_starting = (cached is not None and cached.get("status") == "starting")
+    if cached is not None and not stale_starting and (now - _status_cache["fetched_at"]) < STATUS_CACHE_TTL_S:
         st = dict(cached)
     else:
         try:
@@ -288,9 +292,10 @@ def api_status():
         except TFError as e:
             status, body = _tf_error_response(e)
             return JSONResponse(status_code=status, content=body)
-        _status_cache["value"] = dict(st)
-        _status_cache["fetched_at"] = now
-    st["job"] = jobs.get_job()
+        if st.get("status") != "starting":
+            _status_cache["value"] = dict(st)
+            _status_cache["fetched_at"] = now
+    st["job"] = job
     return st
 
 
@@ -441,7 +446,10 @@ def api_chat_stream(req: ChatRequest):
 
 @app.post("/api/free-ram")
 def api_free_ram(req: FreeRamRequest):
-    return ram.free_ram(dry_run=req.dry_run)
+    result = ram.free_ram(dry_run=req.dry_run)
+    if not req.dry_run:
+        _clear_caches()
+    return result
 
 
 @app.get("/api/doctor")

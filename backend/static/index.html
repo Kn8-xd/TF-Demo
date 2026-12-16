@@ -904,21 +904,23 @@
       state: !fit ? "warn" : fit.fit === "does_not_fit" ? "fail" : "pass",
       what: selectedModel + " model fits",
       detail: !fit ? "Checking…" : fit.fit === "fits_split" ? "Fits split across phone + laptop. " + (fit.reason || "")
-        : fit.fit === "fits_laptop" ? "Fits on the laptop; phone still takes a share so the run crosses USB."
+        : fit.fit === "fits_laptop" ? (forceSplit ? "Fits on the laptop; Force split on — phone takes a few layers across USB." : "Fits on the laptop (runs laptop-only at native speed; Force split off).")
         : (fit.reason || "Does not fit the available RAM."),
       fix: fit && fit.fit === "does_not_fit" ? "Free RAM below, or pick a smaller model." : "",
       val: fit && fit.total_layers ? fit.total_layers + " layers" : "—",
     });
     const doc = pf.doctor;
-    const firstBad = doc && doc.checks ? doc.checks.find((c) => c.status !== "PASS") : null;
+    const firstWarn = doc && doc.checks ? doc.checks.find((c) => c.status === "WARN") : null;
+    const firstBad = doc && doc.checks ? doc.checks.find((c) => c.status === "FAIL") : null;
+    const docOk = doc && doc.failed === 0;
     items.push({
-      state: !doc ? "warn" : doc.passed === doc.total ? "pass" : "fail",
+      state: !doc ? "warn" : docOk ? "pass" : "fail",
       what: "Health checks",
-      detail: !doc ? "Running the 11 checks…" : doc.passed === doc.total
-        ? "All " + doc.total + " checks pass — binaries, ports, GPU, state."
+      detail: !doc ? "Running the 12 checks…" : docOk
+        ? (doc.warned ? doc.passed + " pass, " + doc.warned + " advisory" + (firstWarn ? " (" + firstWarn.name + ": " + firstWarn.detail + ")" : "") + "." : "All " + doc.total + " checks pass — binaries, ports, GPU, state.")
         : firstBad ? firstBad.name + ": " + (firstBad.detail || "failed") : "Some checks failed.",
-      fix: doc && doc.passed !== doc.total ? "Open Check health below for the full list." : "",
-      val: doc ? doc.passed + "/" + doc.total : "—",
+      fix: doc && !docOk ? "Open Check health below for the full list." : "",
+      val: doc ? (docOk ? (doc.passed + doc.warned) + "/" + doc.total : doc.passed + "/" + doc.total) : "—",
     });
     return items;
   }
@@ -1199,7 +1201,7 @@
           finish();
           const name = job.result && job.result.model ? job.result.model : model;
           log("<b>Ready.</b> " + esc(name) + " is up in " + Math.floor((Date.now() - t0) / 1000) + "s. Chat away.", "ok");
-          refreshMetrics(); refreshDevices(); refreshDoctor();
+          refreshStatus(); refreshMetrics(); refreshDevices(); refreshDoctor();
           return;
         }
         if (job && job.status === "failed"){
@@ -1293,6 +1295,7 @@
       if (!res.ok){
         let msg = "HTTP " + res.status;
         try { const e = await res.json(); msg = (e && e.message) ? e.message : msg; } catch (_) {}
+        chatHistory.pop();
         body.classList.remove("caret");
         body.textContent = "Could not chat: " + msg;
         log("Chat failed: " + esc(msg), "err");
@@ -1315,6 +1318,7 @@
             let ev;
             try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
             if (ev.error){
+              chatHistory.pop();
               body.classList.remove("caret");
               body.textContent = "Could not chat: " + (ev.error.message || "error");
               logError(ev.error);
@@ -1349,6 +1353,7 @@
         if (body.textContent.trim()) chatHistory.push({ role: "assistant", content: body.textContent });
         log("Generation stopped.", "act");
       } else {
+        chatHistory.pop();
         body.textContent = "Could not chat: " + (e && e.message ? e.message : String(e));
         logError(e);
       }
@@ -1376,20 +1381,23 @@
   /* ---------- tools ---------- */
   async function doDoctor(){
     const out = $("toolOut");
-    out.innerHTML = '<span class="quiet small">Running the 11 checks…</span>';
+    out.innerHTML = '<span class="quiet small">Running the 12 checks…</span>';
     try {
       const d = await api("/api/doctor");
       pf.doctor = d; renderPreflight();
-      const allOk = d.passed === d.total;
-      let html = '<div class="verdict"><span class="big ' + (allOk ? "ok" : "bad") + '">' + d.passed + "/" + d.total + " pass</span>" +
-        "<span>" + (allOk ? "Everything the stack needs is in place." : "Some checks failed — details below.") + "</span></div>";
-      html += '<div class="doctor-list checks-list">' + (d.checks || []).map((c) =>
-        '<div class="pf ' + (c.status === "PASS" ? "pass" : "fail") + '"><div class="ic">' + (c.status === "PASS" ? "✓" : "!") + "</div>" +
-        '<div><div class="what">' + esc(c.name) + '</div><div class="detail">' + esc(c.detail || "") + "</div></div>" +
-        '<div class="val">' + esc(c.status) + "</div></div>"
-      ).join("") + "</div>";
+      const allOk = d.failed === 0;
+      const okCount = (d.passed || 0) + (d.warned || 0);
+      let html = '<div class="verdict"><span class="big ' + (allOk ? "ok" : "bad") + '">' + okCount + "/" + d.total + " ok</span>" +
+        "<span>" + (allOk ? (d.warned ? "Ready (" + d.warned + " advisory)." : "Everything the stack needs is in place.") : "Some checks failed — details below.") + "</span></div>";
+      html += '<div class="doctor-list checks-list">' + (d.checks || []).map((c) => {
+        const cls = c.status === "PASS" ? "pass" : c.status === "WARN" ? "warn" : "fail";
+        const ic = c.status === "PASS" ? "✓" : c.status === "WARN" ? "!" : "✕";
+        return '<div class="pf ' + cls + '"><div class="ic">' + ic + "</div>" +
+          '<div><div class="what">' + esc(c.name) + '</div><div class="detail">' + esc(c.detail || "") + "</div></div>" +
+          '<div class="val">' + esc(c.status) + "</div></div>";
+      }).join("") + "</div>";
       out.innerHTML = html;
-      log("Health: <b>" + d.passed + "/" + d.total + " pass</b>", allOk ? "ok" : "err");
+      log("Health: <b>" + d.passed + "/" + d.total + " pass" + (d.warned ? ", " + d.warned + " warn" : "") + "</b>", allOk ? "ok" : "err");
     } catch (e) { out.innerHTML = ""; logError(e); }
   }
   async function doFit(){
@@ -1499,7 +1507,7 @@
         const i = modelFiles.findIndex((m) => m.file === selectedModel);
         selectModel(modelFiles[(i + 1) % modelFiles.length].file, true);
       } },
-    { label: "Check health", sub: "11 checks", keys: "doctor health check", run: () => doDoctor() },
+    { label: "Check health", sub: "12 checks", keys: "doctor health check", run: () => doDoctor() },
     { label: "Check fit", sub: "will it fit", keys: "fit ram memory plan", run: () => doFit() },
     { label: "Free RAM", sub: "dry run first", keys: "free ram close apps memory", run: () => doRam() },
     { label: "Presenter mode", sub: "Esc to exit", keys: "presenter demo fullscreen present", run: () => openPresenter() },
@@ -1590,6 +1598,11 @@
     forceSplit = !forceSplit;
     try { localStorage.setItem("tf-force-split", forceSplit ? "1" : "0"); } catch (_) {}
     renderForceSplit();
+    renderPreflight();
+    log(forceSplit ? "Force split on: phone takes layers even if the model fits the laptop."
+                   : "Force split off: fitting models run laptop-only at native speed.", "act");
+  });
+  renderForceSplit();
   function renderSpec(){
     $("btnSpec").setAttribute("aria-pressed", String(specOn));
     $("btnSpec").textContent = specOn ? "Guess model ✓" : "Guess model";
@@ -1602,10 +1615,6 @@
                : "Guess model off.", "act");
   });
   renderSpec();
-    log(forceSplit ? "Force split on: phone takes layers even if the model fits the laptop."
-                   : "Force split off: fitting models run laptop-only at native speed.", "act");
-  });
-  renderForceSplit();
   try { if (localStorage.getItem("tf-demo-safe") === "1") applyDemoSafe(true, false); } catch (_) {}
 
   /* ---------- wire up + poll ---------- */

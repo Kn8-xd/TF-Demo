@@ -51,4 +51,16 @@ ok("all " + str(len(used)) + " JS element ids resolve")
 assert "Planned:" in html and "messages: chatHistory" in html
 ok("presenter honesty + multi-turn wired")
 
+# Batch 1 regressions: btnSpec not trapped in btnForceSplit, WARN not red FAIL,
+# 12 checks label, and frontend/ copy stays in sync with backend/static/.
+assert (ROOT / "frontend" / "index.html").read_bytes() == (
+    ROOT / "backend" / "static" / "index.html").read_bytes(), "frontend/index.html out of sync"
+force_idx = html.index('$("btnForceSplit").addEventListener')
+spec_fn_idx = html.index("function renderSpec()")
+force_end_idx = html.index("renderForceSplit();", force_idx)
+assert spec_fn_idx > force_end_idx, "renderSpec nested inside btnForceSplit handler"
+assert "doc.failed === 0" in html and "d.failed === 0" in html
+assert "11 checks" not in html
+ok("btnSpec scope + doctor WARN + 12 checks + frontend sync")
+
 print("test_module6: ALL " + str(checks) + " PASS")

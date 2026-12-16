@@ -175,4 +175,21 @@ with tempfile.TemporaryDirectory() as tmp:
     model_registry.remove_dir(tmp)
 ok("model folder browse + add + list")
 
+# 16. status cache never serves stale "starting" once stack transitions;
+# free-ram close clears caches.
+import backend.app as app_mod  # noqa: E402
+app_mod._status_cache["value"] = {"status": "starting", "model": "3B"}
+app_mod._status_cache["fetched_at"] = time.time()
+st = client.get("/api/status").json()
+assert st["status"] != "starting", st
+app_mod._caches["probe_key"] = (time.time(), {"dummy": 1})
+_orig_free = app_mod.ram.free_ram
+try:
+    app_mod.ram.free_ram = lambda dry_run=True: {"dry_run": dry_run, "processes": [], "total_mb": 0.0, "closed": True, "count": 1}
+    r = client.post("/api/free-ram", json={"dry_run": False})
+    assert r.status_code == 200 and "probe_key" not in app_mod._caches
+finally:
+    app_mod.ram.free_ram = _orig_free
+ok("status cache skips stale starting + free-ram clears caches")
+
 print("test_module5: ALL " + str(checks) + " PASS")
