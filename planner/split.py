@@ -46,7 +46,23 @@ def _layers_for_budget(gbs, start, budget):
         n += 1
     return n
 
-def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0):
+def _scale_phone_gb(raw_gb, factor):
+    if factor == 1.0 or raw_gb <= 0.0:
+        return round(raw_gb, 2)
+    return round(raw_gb * factor, 2)
+
+
+def _calibration_factor(calibration):
+    if not isinstance(calibration, dict):
+        return 1.0, None
+    meta = dict(calibration) if (calibration.get("applied") or calibration.get("samples", 0) > 0) else None
+    raw_f = calibration.get("factor", 1.0)
+    if calibration.get("applied") and isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool):
+        return max(0.9, min(1.15, float(raw_f))), meta
+    return 1.0, meta
+
+
+def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0, calibration=None):
     total_layers = int(info["block_count"])
     _validate_planner_config(config, ctx)
     model_gb = float(info["file_size_gb"])
@@ -54,6 +70,7 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0):
     overhead = float(info.get("overhead_gb") or 0.0)
     ctx_gb = _kv_gb(info, ctx)
     total_est = round(model_gb + ctx_gb, 3)
+    phone_factor, cal_meta = _calibration_factor(calibration)
     avg_layer = model_gb / total_layers if total_layers else 0
     max_phone_pct = float(config["planner"].get("max_phone_share_pct", 50))
     max_phone_layers = int(total_layers * max_phone_pct / 100)
@@ -98,19 +115,25 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0):
         else:
             assignments = [SplitAssignment(device="laptop", device_id="laptop", layer_start=0, layer_end=total_layers-1, layer_count=total_layers, est_ram_gb=round(_range_gb(gbs, 0, total_layers-1) + overhead, 2), compute="cpu")]
             reason = f"Fits on laptop alone: needs {total_est}GB, laptop usable {laptop_usable}GB."
-        return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit=fit, assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings, calibration=None, created_at_unix=int(time.time()))
+        return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit=fit, assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings, calibration=cal_meta, created_at_unix=int(time.time()))
     # Pooled capacity credits usable VRAM: GPU-resident weights do not
     # also need RAM residency. Without this the gate double-counted GPU
     # layers and rejected splits that physically fit (audit 2026-12-14).
     # Per-device overflow checks below remain the real guard.
-    pooled = laptop_usable + phone_usable + max(0.0, gpu_free - gpu_headroom)
-    if total_est > pooled:
+    usable_vram = max(0.0, gpu_free - gpu_headroom)
+    pooled = laptop_usable + phone_usable + usable_vram
+    non_phone_overflow = max(0.0, total_est - laptop_usable - usable_vram)
+    if non_phone_overflow * phone_factor > phone_usable:
         fit = "does_not_fit"
-        reason = f"Does not fit pooled: needs {total_est}GB, pooled usable {round(pooled,2)}GB (laptop {laptop_usable} + phone {phone_usable}). Try smaller model, Q3 quant, ctx 2048, or close apps to free RAM."
+        cal_note = f" (phone calibrated {phone_factor}x)" if phone_factor != 1.0 else ""
+        reason = f"Does not fit pooled: needs {total_est}GB{cal_note}, pooled usable {round(pooled,2)}GB (laptop {laptop_usable} + phone {phone_usable}). Try smaller model, Q3 quant, ctx 2048, or close apps to free RAM."
         phone_layers = 0 if phone is None else min(remaining, max_phone_layers)
         laptop_layers = remaining - phone_layers
-        assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone)
-        return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit=fit, assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings + ["Plan shown is unsafe - do not run it."], calibration=None, created_at_unix=int(time.time()))
+        assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone, phone_factor=phone_factor)
+        raw_phone_gb = _range_gb(gbs, gpu_layers + laptop_layers, total_layers - 1) if phone_layers > 0 else 0.0
+        cal_phone_gb = _scale_phone_gb(raw_phone_gb, phone_factor) if phone_layers > 0 else 0.0
+        adj_total = round(total_est + (cal_phone_gb - raw_phone_gb), 3) if (phone_layers > 0 and phone_factor != 1.0) else total_est
+        return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit=fit, assignments=assignments, context_gb=ctx_gb, total_est_gb=adj_total, reason=reason, warnings=warnings + ["Plan shown is unsafe - do not run it."], calibration=cal_meta, created_at_unix=int(time.time()))
     # Minimum phone layers (audit 2026-12-14): phone compute is the
     # bottleneck and every phone layer crosses USB at load, so the phone
     # takes only what the laptop cannot hold (CPU weights + KV), up to
@@ -124,25 +147,31 @@ def plan_split(info, laptop, phone, gpu, config, ctx=2048, reserve_vram_gb=0.0):
             laptop_layers -= 1
     gpu_gb = round(_range_gb(gbs, 0, gpu_layers-1) + overhead, 2) if gpu_layers > 0 else 0.0
     cpu_gb = round(_range_gb(gbs, gpu_layers, gpu_layers + laptop_layers - 1), 2) if laptop_layers > 0 else 0.0
-    phone_gb = round(_range_gb(gbs, gpu_layers + laptop_layers, total_layers-1), 2) if phone_layers > 0 else 0.0
+    raw_phone_gb = _range_gb(gbs, gpu_layers + laptop_layers, total_layers-1) if phone_layers > 0 else 0.0
+    phone_gb = _scale_phone_gb(raw_phone_gb, phone_factor) if phone_layers > 0 else 0.0
+    adj_total = round(total_est + (phone_gb - raw_phone_gb), 3) if (phone_layers > 0 and phone_factor != 1.0) else total_est
     overflow = None
     if cpu_gb + ctx_gb > laptop_usable + 0.05:
         overflow = f"laptop CPU needs {cpu_gb}GB but usable is {laptop_usable}GB"
     elif phone_gb > phone_usable + 0.05:
-        overflow = f"phone needs {phone_gb}GB but usable is {phone_usable}GB"
-    elif gpu_gb > max(0.0, gpu_free - gpu_headroom) + 0.05 and gpu_layers > 0:
-        overflow = f"GPU needs {gpu_gb}GB but usable VRAM is {round(max(0.0, gpu_free - gpu_headroom),2)}GB"
+        cal_txt = f" (calibrated {phone_factor}x)" if phone_factor != 1.0 else ""
+        overflow = f"phone needs {phone_gb}GB{cal_txt} but usable is {phone_usable}GB"
+    elif gpu_gb > usable_vram + 0.05 and gpu_layers > 0:
+        overflow = f"GPU needs {gpu_gb}GB but usable VRAM is {round(usable_vram,2)}GB"
     if overflow:
-        assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone)
-        return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit="does_not_fit", assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=f"Does not fit pooled: {overflow}. Try smaller model, Q3 quant, or close apps.", warnings=warnings + ["Plan shown is unsafe - do not run it."], calibration=None, created_at_unix=int(time.time()))
+        assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone, phone_factor=phone_factor)
+        return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit="does_not_fit", assignments=assignments, context_gb=ctx_gb, total_est_gb=adj_total, reason=f"Does not fit pooled: {overflow}. Try smaller model, Q3 quant, or close apps.", warnings=warnings + ["Plan shown is unsafe - do not run it."], calibration=cal_meta, created_at_unix=int(time.time()))
     warnings.append("Pooled speed is bottlenecked by the slowest device (phone) - expect slower tok/s than GPU-only.")
-    assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone)
-    reason = f"Fits split: GPU {gpu_layers} layers, laptop CPU {laptop_layers} layers, phone {phone_layers} layers. Needs {total_est}GB, pooled usable {round(pooled,2)}GB."
+    assignments = _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone, phone_factor=phone_factor)
+    reason = f"Fits split: GPU {gpu_layers} layers, laptop CPU {laptop_layers} layers, phone {phone_layers} layers. Needs {adj_total}GB, pooled usable {round(pooled,2)}GB."
+    if phone_layers > 0 and phone_factor != 1.0:
+        t_lbl = cal_meta.get("transport", "phone") if cal_meta else "phone"
+        reason += f" Calibration [{t_lbl}] {phone_factor}x (phone {round(raw_phone_gb,2)}GB -> {phone_gb}GB)."
     if reserve_vram_gb:
         reason += f" Spec reserve {reserve_vram_gb}GB VRAM held for the draft model."
-    return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit="fits_split", assignments=assignments, context_gb=ctx_gb, total_est_gb=total_est, reason=reason, warnings=warnings, calibration=None, created_at_unix=int(time.time()))
+    return SplitPlan(model_name=Path(info["path"]).name, model_path=str(info["path"]), model_size_gb=model_gb, total_layers=total_layers, hidden_size=int(info["embedding_length"] or 0), fit="fits_split", assignments=assignments, context_gb=ctx_gb, total_est_gb=adj_total, reason=reason, warnings=warnings, calibration=cal_meta, created_at_unix=int(time.time()))
 
-def _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone):
+def _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gbs, overhead, laptop, phone, phone_factor=1.0):
     out = []
     start = 0
     if gpu_layers > 0:
@@ -152,6 +181,7 @@ def _build_assignments(total_layers, gpu_layers, laptop_layers, phone_layers, gb
         out.append(SplitAssignment(device="laptop", device_id="laptop", layer_start=start, layer_end=start+laptop_layers-1, layer_count=laptop_layers, est_ram_gb=round(_range_gb(gbs, start, start+laptop_layers-1), 2), compute="cpu"))
         start += laptop_layers
     if phone_layers > 0 and phone is not None:
-        out.append(SplitAssignment(device="phone", device_id=phone.device_id, layer_start=start, layer_end=start+phone_layers-1, layer_count=phone_layers, est_ram_gb=round(_range_gb(gbs, start, start+phone_layers-1), 2), compute="phone"))
+        ph_ram = _scale_phone_gb(_range_gb(gbs, start, start+phone_layers-1), phone_factor)
+        out.append(SplitAssignment(device="phone", device_id=phone.device_id, layer_start=start, layer_end=start+phone_layers-1, layer_count=phone_layers, est_ram_gb=ph_ram, compute="phone"))
         start += phone_layers
     return out

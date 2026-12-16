@@ -7,7 +7,7 @@ Files:
 - device_probe.py - laptop RAM via psutil, phone RAM via adb shell /proc/meminfo. No hardcoded models, laptop from platform, phone from getprop/nproc. TF-ADB-001 if no device.
 - gpu_detect.py - nvidia-smi VRAM total/free, clean fallback if no GPU.
 - split.py - 3-way split: GPU layers first, then laptop CPU, then phone capped at config max_phone_share_pct default 50 percent. KV cache Q8_0.
-- calibration.py - Phase A observe-only cache (.tetherflow-calibration.json): records predicted vs actual phone MB separately for shell and agent; previews candidate factor (median ratio clamped to [0.9, 1.15] after >= 3 runs) in --dry-run, status, and doctor without changing split decisions.
+- calibration.py - per-(model, transport) cache (.tetherflow-calibration.json): records predicted vs actual phone MB separately for shell and agent, and applies the clamped [0.9, 1.15] median factor in planner estimates once >= 3 runs exist; surfaced in --dry-run, status, and doctor.
 - fit_advisor.py - ties it together, prints a SplitPlan.
 
 Usage: python -m planner.fit_advisor .\models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --ctx 2048

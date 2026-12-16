@@ -255,7 +255,12 @@ def execution_split(plan, total_layers, model_path, config, force_split=True):
         forced = min(forced, max_share)
         try:
             free_bytes = adb.phone_free_gb(config) * 1024 ** 3
-            bytes_per_layer = model_path.stat().st_size / total_layers
+            cal_info = plan.get("calibration") if isinstance(plan, dict) else None
+            cal_factor = (float(cal_info["factor"])
+                          if (isinstance(cal_info, dict) and cal_info.get("applied")
+                              and isinstance(cal_info.get("factor"), (int, float)))
+                          else 1.0)
+            bytes_per_layer = (model_path.stat().st_size / total_layers) * cal_factor
             ram_cap = int(free_bytes * 0.8 / bytes_per_layer)
             forced = min(forced, ram_cap)
         except TFError:
@@ -451,35 +456,39 @@ def verify_phone_proof(config, phone_transport, phone_layers, expected_kb,
 
 
 def _calibration_report(model_name=None, transport=None):
-    """Collect and print Phase A observe-only calibration state (never fails caller)."""
+    """Collect and print calibration state for status/doctor (never fails caller)."""
     try:
         if model_name and transport in cal.TRANSPORTS:
             by_t = cal.summarize_model(model_name)
             active = by_t[transport]
-            print("calibration (observe-only): " + model_name + " " + cal.format_entry_brief(active))
+            mode = "active" if active["applied"] else active["mode"]
+            print("calibration: " + model_name + " " + cal.format_entry_brief(active))
             other = "agent" if transport == "shell" else "shell"
             if by_t[other]["samples"] > 0:
                 print("calibration (other transport): " + model_name + " " + cal.format_entry_brief(by_t[other]))
-            return {"mode": "observe_only", "model": model_name, "active_transport": transport,
+            return {"mode": mode, "model": model_name, "active_transport": transport,
                     "active": active, "by_transport": by_t}
         if model_name:
             by_t = cal.summarize_model(model_name)
             parts = [cal.format_entry_brief(by_t[t]) for t in cal.TRANSPORTS]
-            print("calibration (observe-only): " + model_name + " " + "; ".join(parts))
-            return {"mode": "observe_only", "model": model_name, "by_transport": by_t}
+            any_applied = any(by_t[t]["applied"] for t in cal.TRANSPORTS)
+            print("calibration: " + model_name + " " + "; ".join(parts))
+            return {"mode": "active" if any_applied else "inactive",
+                    "model": model_name, "by_transport": by_t}
         entries = cal.summarize_all()
         if not entries:
-            print("calibration (observe-only): none recorded yet.")
-            return {"mode": "observe_only", "entries": []}
+            print("calibration: none recorded yet (factor 1.0x).")
+            return {"mode": "no_data", "entries": []}
+        any_applied = any(e["applied"] for e in entries)
         parts = [e["model"] + " " + cal.format_entry_brief(e) for e in entries]
-        print("calibration (observe-only): " + "; ".join(parts))
-        return {"mode": "observe_only", "entries": entries}
+        print("calibration: " + "; ".join(parts))
+        return {"mode": "active" if any_applied else "inactive", "entries": entries}
     except Exception:
-        return {"mode": "observe_only", "entries": []}
+        return {"mode": "inactive", "entries": []}
 
 
-def _dry_run_calibration(config, args, model_name, model, cpu_only, phone_layers, total_layers):
-    """Print Phase A calibration preview for --dry-run (never changes split decisions)."""
+def _dry_run_calibration(config, args, model_name, model, plan, cpu_only, phone_layers, total_layers):
+    """Print calibration status and applied/candidate factor for --dry-run."""
     transport_pref = (getattr(args, "phone_transport", None)
                       or config.get("phone", {}).get("transport", "auto")
                       or "auto").lower()
@@ -494,13 +503,15 @@ def _dry_run_calibration(config, args, model_name, model, cpu_only, phone_layers
         summary[t] = st
         est_txt = ""
         if not cpu_only and phone_layers > 0 and pred_mb > 0:
-            would_mb = round(pred_mb * st["factor"], 1)
+            scaled_mb = round(pred_mb * st["factor"], 1)
             est_txt = ("; " + str(phone_layers) + " phone layers: "
-                       + str(pred_mb) + " MB -> " + str(would_mb) + " MB")
-        print("dry-run: calibration " + cal.format_entry_brief(st) + est_txt
-              + " (Phase A observe-only: split unchanged).")
+                       + str(pred_mb) + " MB -> " + str(scaled_mb) + " MB")
+        print("dry-run: calibration " + cal.format_entry_brief(st) + est_txt + ".")
     if cpu_only or phone_layers == 0:
-        print("dry-run: calibration phone layers=0 (Phase A observe-only: split unchanged).")
+        plan_cal = plan.get("calibration") if isinstance(plan, dict) else None
+        note = ("applied " + str(plan_cal["factor"]) + "x in fit"
+                if (isinstance(plan_cal, dict) and plan_cal.get("applied")) else "factor 1.0x")
+        print("dry-run: calibration phone layers=0 (" + note + ").")
     return summary, pred_mb
 
 
@@ -979,10 +990,13 @@ def _do_up(args):
     t0 = time.time()
     def _t():
         return str(round(time.time() - t0, 1)) + "s"
+    transport_pref = (getattr(args, "phone_transport", None)
+                      or config.get("phone", {}).get("transport", "auto"))
     try:
         reserve = float(config.get("spec", {}).get("reserve_vram_gb", 0.6)) if spec_on else 0.0
         plan = _plan_dict(fit_model(str(model), ctx=config["planner"]["context_length"],
-                                    cpu_only=cpu_only, reserve_vram_gb=reserve))
+                                    cpu_only=cpu_only, reserve_vram_gb=reserve,
+                                    transport=transport_pref))
     except TFError:
         raise
     except (ValueError, FileNotFoundError) as e:
@@ -1023,11 +1037,12 @@ def _do_up(args):
                   " pinned to " + str(config.get("spec", {}).get("device", "CUDA0")) +
                   ", n-max " + str(config.get("spec", {}).get("n_max", 3)) + ".")
         cal_summary, pred_mb = _dry_run_calibration(
-            config, args, model_name, model, cpu_only, ph, plan["total_layers"])
+            config, args, model_name, model, plan, cpu_only, ph, plan["total_layers"])
         print("dry-run: nothing started, phone untouched.")
         return {"status": "dry_run", "model": model_name, "fit": plan["fit"],
                 "total_layers": plan["total_layers"], "assignments": plan.get("assignments", []),
-                "predicted_phone_mb": pred_mb, "calibration": cal_summary}
+                "predicted_phone_mb": pred_mb, "calibration": cal_summary,
+                "plan_calibration": plan.get("calibration")}
     if plan["fit"] == "does_not_fit":
         raise TFError("TF-PLAN-003", "Model does not fit: " + plan["reason"],
                       "close apps to free RAM, or use a smaller model.")
@@ -1068,9 +1083,6 @@ def _do_up(args):
         print("spec: on - draft " + draft_path.name + " guesses on the laptop GPU, "
               "target verifies. Phone proof must stay unchanged.")
     use_phone = not mock and mode == "split"
-    # --phone-transport flag wins over [phone] transport in the toml.
-    transport_pref = (getattr(args, "phone_transport", None)
-                      or config.get("phone", {}).get("transport", "auto"))
     _phone_out = {}
     _phone_thread = None
     if use_phone:
@@ -1260,11 +1272,14 @@ def _do_up(args):
                     if cal.record_run(model_name, phone_transport, phone_layers,
                                       predicted_phone_mb, actual_phone_mb):
                         cal_st = cal.calibration_status(model_name, phone_transport)
+                        state_note = ("active " + str(cal_st["factor"]) + "x"
+                                      if cal_st["applied"]
+                                      else "needs >=" + str(cal_st["min_runs"]) + " to apply")
                         print("calibration [" + phone_transport + "]: recorded " +
                               str(predicted_phone_mb) + " MB predicted vs " +
                               str(actual_phone_mb) + " MB actual (" + str(phone_layers) +
                               " layers, " + str(cal_st["samples"]) + "/" +
-                              str(cal_st["min_runs"]) + " runs, observe-only).")
+                              str(cal_st["min_runs"]) + " runs, " + state_note + ").")
         assignments = _actual_assignments(plan, phone_layers, gpu_layers, cpu_layers, total_layers)
         _save_run_json(run_dir, {
             "model": model_name,

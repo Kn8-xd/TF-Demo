@@ -1,11 +1,8 @@
-"""Planner calibration (Phase A: observe-only cache + factor preview).
+"""Planner calibration: per-(model, transport) cache and bounded [0.9, 1.15] factor.
 
-Records predicted vs actual phone weight RAM per split run so Phase B can later
-apply a bounded per-(model, transport) correction factor. Phase A only records
-and reports what factor *would* apply — it never alters split decisions.
-
-Shell RSS (`VmRSS`) and companion agent (`proof_delta_kb`) measure different
-things and are strictly isolated under separate keys per model.
+Records raw predicted (GGUF tensor MiB) vs actual phone weight RAM per split
+run, then applies the clamped median correction factor once >= 3 runs exist
+for that exact (model, transport). Shell VmRSS and agent proof_delta_kb never mix.
 """
 import json
 import math
@@ -14,6 +11,7 @@ import time
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-calibration.json"
+PHONE_CACHE_PATH = Path(__file__).resolve().parent.parent / ".tetherflow-phonecache.json"
 MIN_RUNS = 3
 FACTOR_MIN = 0.9
 FACTOR_MAX = 1.15
@@ -79,9 +77,29 @@ def _entries_for(data, model_name, transport):
     return out
 
 
+def resolve_transport(config, serial=None, pref=None, phone_cache_path=None):
+    """Resolve effective phone transport ('shell' or 'agent') without side effects.
+    Matches auto precedence: explicit pref/config wins, else blocked shell in
+    .tetherflow-phonecache.json picks 'agent', else 'shell'."""
+    p = (pref or (config.get("phone", {}) if isinstance(config, dict) else {}).get("transport") or "auto").lower()
+    if p in TRANSPORTS:
+        return p
+    if serial:
+        try:
+            cp = Path(phone_cache_path) if phone_cache_path is not None else PHONE_CACHE_PATH
+            if cp.exists():
+                cache = json.loads(cp.read_text(encoding="utf-8"))
+                entry = cache.get(serial) if isinstance(cache, dict) else None
+                if isinstance(entry, dict) and entry.get("shell_bind") == "blocked":
+                    return "agent"
+        except Exception:
+            pass
+    return "shell"
+
+
 def predict_phone_mb(model_path, phone_layers, total_layers=None, fallback_bytes=None, per_layer_gb=None):
-    """Predict phone weight RAM in MB (MiB) from GGUF per-layer tensors.
-    Falls back to file_size / total_layers when GGUF tensor metadata is absent."""
+    """Predict raw (uncalibrated) phone weight RAM in MB (MiB) from GGUF per-layer
+    tensors. Falls back to file_size / total_layers when tensor metadata is absent."""
     n = int(phone_layers or 0)
     if n <= 0:
         return 0.0
@@ -103,7 +121,8 @@ def predict_phone_mb(model_path, phone_layers, total_layers=None, fallback_bytes
 
 
 def record_run(model_name, transport, phone_layers, predicted_mb, actual_mb, path=None):
-    """Record one verified split run. Never mixes shell and agent measurements."""
+    """Record one verified split run (raw predicted_mb vs actual_mb).
+    Never mixes shell and agent measurements."""
     if not model_name or transport not in TRANSPORTS:
         return False
     if isinstance(phone_layers, bool):
@@ -150,7 +169,8 @@ def record_run(model_name, transport, phone_layers, predicted_mb, actual_mb, pat
 
 
 def calibration_status(model_name, transport, path=None, _data=None):
-    """Return Phase A calibration summary and candidate Phase B factor (observe-only)."""
+    """Return calibration summary and bounded [0.9, 1.15] factor for (model_name, transport).
+    Applies only when >= MIN_RUNS (3) valid runs exist; otherwise factor=1.0, applied=False."""
     base = {
         "model": model_name,
         "transport": transport,
@@ -163,7 +183,7 @@ def calibration_status(model_name, transport, path=None, _data=None):
         "last_predicted_mb": None,
         "last_actual_mb": None,
         "applied": False,
-        "mode": "observe_only",
+        "mode": "no_data",
     }
     if not model_name or transport not in TRANSPORTS:
         return base
@@ -178,9 +198,13 @@ def calibration_status(model_name, transport, path=None, _data=None):
         bounded = max(FACTOR_MIN, min(FACTOR_MAX, raw))
         factor = round(bounded, 4)
         clamped = abs(factor - raw) > 1e-6
+        applied = True
+        mode = "active"
     else:
         factor = 1.0
         clamped = False
+        applied = False
+        mode = "insufficient_data"
     last = entries[-1]
     base.update({
         "samples": len(entries),
@@ -188,6 +212,8 @@ def calibration_status(model_name, transport, path=None, _data=None):
         "raw_factor": raw,
         "factor": factor,
         "clamped": clamped,
+        "applied": applied,
+        "mode": mode,
         "last_predicted_mb": last["predicted_mb"],
         "last_actual_mb": last["actual_mb"],
     })
@@ -213,15 +239,15 @@ def summarize_all(path=None):
 
 
 def format_entry_brief(st):
-    """One concise plain-English phrase describing one (model, transport) status."""
+    """One concise plain-English phrase describing one (model, transport) state."""
     tag = "[" + str(st["transport"]) + "]"
     n = st["samples"]
     need = st["min_runs"]
     if n == 0:
-        return tag + " 0/" + str(need) + " runs (no data; would use 1.0x)"
+        return tag + " 0/" + str(need) + " runs (no data; factor 1.0x)"
     raw_txt = "raw " + str(st["raw_factor"]) + "x"
     if not st["ready"]:
-        return tag + " " + str(n) + "/" + str(need) + " runs (" + raw_txt + ", needs >=" + str(need) + "; would apply 1.0x)"
+        return tag + " " + str(n) + "/" + str(need) + " runs (" + raw_txt + ", needs >=" + str(need) + "; factor 1.0x)"
     clamp_txt = ", clamped [" + str(FACTOR_MIN) + ", " + str(FACTOR_MAX) + "]" if st["clamped"] else ""
     return (tag + " " + str(n) + " runs (" + raw_txt + clamp_txt +
-            " -> would apply " + str(st["factor"]) + "x)")
+            " -> applied " + str(st["factor"]) + "x)")

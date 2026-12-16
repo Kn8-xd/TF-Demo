@@ -6,6 +6,7 @@ from planner.gguf_reader import read_gguf_info
 from planner.device_probe import probe_laptop, probe_phone
 from planner.gpu_detect import detect_gpu
 from planner.split import plan_split
+from planner.calibration import calibration_status, resolve_transport
 from contracts.models import DeviceStatus
 
 def _mock_devices():
@@ -23,7 +24,7 @@ def _mock_devices():
     gpu = {"gpu_available": True, "gpu_name": "NVIDIA GeForce RTX 4050 Laptop GPU", "gpu_vram_total_gb": 6.0, "gpu_vram_free_gb": 5.78}
     return laptop, phone, gpu
 
-def fit_model(model_path, ctx=None, cpu_only=False, reserve_vram_gb=0.0):
+def fit_model(model_path, ctx=None, cpu_only=False, reserve_vram_gb=0.0, transport=None, calibration_path=None):
     # Repo-anchored (audit I2): relative load died when uvicorn was
     # launched from another directory, while doctor still passed.
     cfg = load_config(str(Path(__file__).resolve().parents[1] / "tetherflow.toml"))
@@ -68,7 +69,11 @@ def fit_model(model_path, ctx=None, cpu_only=False, reserve_vram_gb=0.0):
         laptop.gpu_name = None
         laptop.gpu_vram_total_gb = None
         laptop.gpu_vram_free_gb = None
-    plan = plan_split(info, laptop, phone, gpu, cfg, ctx=ctx, reserve_vram_gb=reserve_vram_gb)
+    cal_status = None
+    if not cpu_only:
+        resolved_t = resolve_transport(cfg, serial=phone.device_id if phone else None, pref=transport)
+        cal_status = calibration_status(Path(model_path).name, resolved_t, path=calibration_path)
+    plan = plan_split(info, laptop, phone, gpu, cfg, ctx=ctx, reserve_vram_gb=reserve_vram_gb, calibration=cal_status)
     return plan
 
 if __name__ == "__main__":
