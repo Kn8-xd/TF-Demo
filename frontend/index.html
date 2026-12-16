@@ -1,0 +1,2018 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="ink">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TetherFlow</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='5' width='5' height='6' fill='%235B8DEF'/%3E%3Crect x='10' y='5' width='5' height='6' fill='%23FF4D00'/%3E%3Crect x='6' y='7' width='4' height='2' fill='%23A3E635'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#EDEAE2; --surface:#F7F5EF; --surface2:#E3DFD2; --line:#CFC9B8;
+    --ink:#141310; --ink2:#5C594E; --ink3:#98937F;
+    --accent:#D63D00; --accent-soft:rgba(214,61,0,.10); --accent-ink:#FFF6EE;
+    --accent-glow:rgba(214,61,0,.35);
+    --laptop:#2F5FB3; --laptop-soft:rgba(47,95,179,.12);
+    --live:#4E7A00; --live-soft:rgba(78,122,0,.12);
+    --red:#C81E1E; --red-soft:rgba(200,30,30,.08);
+    --amber:#9A5B00; --amber-soft:rgba(154,91,0,.10);
+    --track:#DCD7C6; --seg-idle:#D8D2BE;
+    --shadow:0 18px 44px rgba(20,19,16,.10);
+    --sans:system-ui,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    --mono:ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,Menlo,monospace;
+    --ease:cubic-bezier(.22,1,.36,1);
+  }
+  [data-theme="ink"]{
+    --bg:#0A0A0B; --surface:#101012; --surface2:#17171A; --line:#26262C;
+    --ink:#F2F0E9; --ink2:#A7A49A; --ink3:#62605A;
+    --accent:#FF4D00; --accent-soft:rgba(255,77,0,.13); --accent-ink:#1A0A00;
+    --accent-glow:rgba(255,77,0,.45);
+    --laptop:#5B8DEF; --laptop-soft:rgba(91,141,239,.14);
+    --live:#A3E635; --live-soft:rgba(163,230,53,.12);
+    --red:#FF5A4E; --red-soft:rgba(255,90,78,.10);
+    --amber:#FFB020; --amber-soft:rgba(255,176,32,.10);
+    --track:#1C1C20; --seg-idle:#222228;
+    --shadow:0 22px 50px rgba(0,0,0,.45);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--bg); color:var(--ink); font-family:var(--sans);
+    min-height:100vh; -webkit-font-smoothing:antialiased; overflow-x:hidden;
+    transition:background .35s var(--ease), color .35s var(--ease);
+  }
+  button{font-family:var(--sans); cursor:pointer; color:inherit}
+  button:focus-visible, input:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+  .quiet{color:var(--ink2)} .small{font-size:13px} .mono{font-family:var(--mono)}
+
+  /* ambient layers */
+  #silk{position:fixed; inset:0; z-index:0; width:100%; height:100%; pointer-events:none}
+  .bg-grain{position:fixed; inset:0; z-index:1; pointer-events:none; opacity:.05;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E")}
+  .page{position:relative; z-index:2}
+  .wrap{max-width:1180px; margin:0 auto; padding:10px 22px 44px}
+
+  /* ---------- hero ---------- */
+  .hero{position:relative; min-height:96vh; display:flex; flex-direction:column; overflow:hidden}
+  #heroCanvas{position:absolute; inset:0; width:100%; height:100%}
+  .hero-fade{position:absolute; left:0; right:0; bottom:0; height:180px; pointer-events:none;
+    background:linear-gradient(180deg, transparent, var(--bg))}
+  .hero-bar{position:relative; z-index:3; width:100%; max-width:1180px; margin:0 auto;
+    padding:24px 22px 0; display:flex; align-items:center; gap:12px; flex-wrap:wrap}
+  .brand{display:flex; align-items:center; gap:11px; margin-right:auto}
+  .mark{display:flex; align-items:center; gap:3px}
+  .mark i{display:block; width:12px; height:15px}
+  .mark .a{background:var(--laptop)} .mark .b{background:var(--accent)}
+  .mark .link{width:14px; height:3px; background:var(--ink3)}
+  .brand .name{font-size:17px; font-weight:800; letter-spacing:.14em}
+  .brand .tag{font-family:var(--mono); font-size:11px; color:var(--ink2); letter-spacing:.08em; margin-top:2px}
+  .status{display:inline-flex; align-items:center; gap:8px; font-family:var(--mono);
+    font-size:12px; font-weight:700; letter-spacing:.1em; text-transform:uppercase;
+    padding:9px 14px; border:1px solid var(--line); background:var(--surface)}
+  .status .dot{width:8px; height:8px; background:var(--ink3); flex:none}
+  .status.up{color:var(--live); border-color:var(--live)}
+  .status.up .dot{background:var(--live); box-shadow:0 0 12px var(--live)}
+  .status.starting{color:var(--amber); border-color:var(--amber)}
+  .status.starting .dot{background:var(--amber); animation:pulse 1.1s ease-in-out infinite}
+  .status.failed{color:var(--red); border-color:var(--red)}
+  .status.failed .dot{background:var(--red)}
+  @keyframes pulse{50%{transform:scale(1.5); opacity:.5}}
+  .icon-btn{position:relative; overflow:hidden; display:inline-flex; align-items:center; gap:7px;
+    padding:9px 14px; border:1px solid var(--line); background:var(--surface);
+    font-family:var(--mono); font-size:11.5px; font-weight:700; letter-spacing:.1em; text-transform:uppercase;
+    transition:border-color .18s, color .18s, transform .12s var(--ease)}
+  .icon-btn:hover{border-color:var(--accent); color:var(--accent)}
+  .icon-btn:active{transform:translateY(1px)}
+  .icon-btn kbd{font-family:var(--mono); font-size:10.5px; color:var(--ink2);
+    border:1px solid var(--line); padding:1px 5px}
+  .hero-inner{position:relative; z-index:3; width:100%; max-width:1180px; margin:auto;
+    padding:40px 22px 30px; pointer-events:none}
+  .hero-inner > *{pointer-events:auto}
+  .eyebrow{font-family:var(--mono); font-size:12px; font-weight:700; letter-spacing:.32em;
+    color:var(--live); text-transform:uppercase}
+  .eyebrow::before{content:"▸ "}
+  h1.title{margin:14px 0 0; font-size:clamp(42px,11.5vw,152px); line-height:.92;
+    font-weight:850; letter-spacing:-.035em; text-transform:uppercase}
+  h1.title .flow{color:var(--accent); text-shadow:0 0 44px var(--accent-glow)}
+  .hero-sub{margin-top:20px; max-width:640px; font-size:clamp(16px,2vw,20px);
+    line-height:1.55; color:var(--ink2); font-weight:550}
+  .hero-sub b{color:var(--ink)}
+  .hero-sub .o{color:var(--accent); font-weight:750}
+  .hero-sub .b{color:var(--laptop); font-weight:750}
+  .word{display:inline-block; opacity:0; transform:translateY(14px); filter:blur(6px);
+    animation:wordIn .7s var(--ease) forwards}
+  @keyframes wordIn{to{opacity:1; transform:none; filter:none}}
+  .controls{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:34px}
+  .seg button{position:relative; z-index:1; border:0; background:transparent; padding:10px 22px;
+    font-family:var(--mono); font-size:13px; font-weight:800; letter-spacing:.08em;
+    color:var(--ink2); transition:color .2s}
+  .seg button.on{color:var(--accent-ink)}
+  .model-pick{display:flex; gap:0}
+  .model-select{appearance:none; -webkit-appearance:none; background:var(--surface);
+    border:1px solid var(--line); color:var(--ink); font-family:var(--mono);
+    font-size:13px; font-weight:700; letter-spacing:.02em; padding:12px 38px 12px 16px;
+    max-width:min(420px,72vw); cursor:pointer;
+    background-image:linear-gradient(45deg,transparent 49%,var(--ink2) 50%),linear-gradient(-45deg,transparent 49%,var(--ink2) 50%);
+    background-position:calc(100% - 20px) 55%,calc(100% - 14px) 55%;
+    background-size:6px 6px; background-repeat:no-repeat}
+  .model-select:hover{border-color:var(--ink2)}
+  .model-select option{background:var(--surface); color:var(--ink)}
+  .btn.add-folder{border-left:0; padding:13px 16px}
+  .folder-box{position:relative; max-width:620px; margin:10vh auto 0; background:var(--surface);
+    border:1px solid var(--line); box-shadow:0 30px 80px rgba(0,0,0,.5);
+    overflow:hidden; animation:pop .26s var(--ease)}
+  .folder-head{display:flex; align-items:center; gap:10px; padding:16px 18px; border-bottom:1px solid var(--line)}
+  .folder-head strong{font-family:var(--mono); font-size:13px; letter-spacing:.1em; text-transform:uppercase}
+  .folder-path{flex:1; font-family:var(--mono); font-size:12px; color:var(--ink2);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left}
+  .folder-list{max-height:320px; overflow-y:auto; padding:7px}
+  .folder-item{display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0;
+    background:transparent; padding:11px 13px; font-size:14px; font-weight:600; color:var(--ink)}
+  .folder-item:hover{background:var(--accent); color:var(--accent-ink)}
+  .folder-item .sub{margin-left:auto; font-family:var(--mono); font-size:11px; color:var(--ink3)}
+  .folder-item:hover .sub{color:var(--accent-ink)}
+  .folder-foot{display:flex; align-items:center; gap:12px; padding:14px 18px; border-top:1px solid var(--line)}
+  .folder-foot .hint{font-family:var(--mono); font-size:11px; color:var(--ink3)}
+  .btn{position:relative; overflow:hidden; padding:13px 26px; border:1px solid var(--line);
+    background:var(--surface); font-family:var(--mono); font-size:13px; font-weight:800;
+    letter-spacing:.1em; text-transform:uppercase;
+    transition:transform .12s var(--ease), border-color .18s, color .18s, opacity .2s}
+  .btn:hover:not(:disabled){border-color:var(--ink2)}
+  .btn:active:not(:disabled){transform:translateY(1px)}
+  .btn:disabled{opacity:.35; cursor:not-allowed}
+  .btn:not(.primary)::after{content:""; position:absolute; top:0; bottom:0; width:55%;
+    left:-70%; transform:skewX(-22deg);
+    background:linear-gradient(90deg, transparent, rgba(255,255,255,.16), transparent);
+    transition:left .55s var(--ease)}
+  .btn:not(.primary):hover:not(:disabled)::after{left:125%}
+  .btn.primary{background:var(--accent); border-color:var(--accent); color:var(--accent-ink);
+    box-shadow:0 10px 34px var(--accent-glow)}
+  .btn.primary::before,.btn.primary::after{content:""; position:absolute; width:46%; height:2px;
+    background:radial-gradient(ellipse at center, #fff, transparent 70%); opacity:.95}
+  .btn.primary::before{top:0; left:-46%; animation:starTop 2.6s linear infinite}
+  .btn.primary::after{bottom:0; right:-46%; animation:starBottom 2.6s linear infinite}
+  @keyframes starTop{to{left:104%}}
+  @keyframes starBottom{to{right:104%}}
+  .preflight-summary{font-family:var(--mono); font-size:12px; font-weight:700;
+    letter-spacing:.08em; text-transform:uppercase; display:inline-flex; align-items:center; gap:8px}
+  .preflight-summary .dot{width:8px; height:8px; background:var(--ink3)}
+  .preflight-summary.ok{color:var(--live)} .preflight-summary.ok .dot{background:var(--live); box-shadow:0 0 10px var(--live)}
+  .preflight-summary.warn{color:var(--amber)} .preflight-summary.warn .dot{background:var(--amber)}
+  .running-model{font-family:var(--mono); font-size:12px; color:var(--ink2); margin-left:auto;
+    max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .scroll-cue{position:relative; z-index:3; width:100%; max-width:1180px; margin:0 auto;
+    padding:0 22px 30px; display:flex; align-items:center; gap:14px;
+    font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:.3em;
+    color:var(--ink2); text-transform:uppercase; background:none; border:0; text-align:left}
+  .scroll-cue .line{flex:0 0 72px; height:1px; background:var(--ink3); position:relative; overflow:hidden}
+  .scroll-cue .line::after{content:""; position:absolute; inset:0; background:var(--accent);
+    transform:translateX(-100%); animation:cue 2.2s var(--ease) infinite}
+  @keyframes cue{55%{transform:none}100%{transform:translateX(100%)}}
+  .scroll-cue:hover{color:var(--accent)}
+
+  /* ---------- dashboard ---------- */
+  .stack-head{display:flex; align-items:baseline; gap:16px; margin:34px 0 20px; flex-wrap:wrap}
+  .stack-head .idx{font-family:var(--mono); font-size:12px; font-weight:800; color:var(--accent); letter-spacing:.2em}
+  .stack-head h2{margin:0; font-size:clamp(26px,4vw,40px); font-weight:850; letter-spacing:-.03em; text-transform:uppercase}
+  .stack-head .hint{font-family:var(--mono); font-size:11.5px; color:var(--ink2); letter-spacing:.1em; text-transform:uppercase}
+  .main{display:grid; grid-template-columns:448px 1fr; gap:18px; align-items:start}
+  .col{display:flex; flex-direction:column; gap:18px; min-width:0}
+  .card{position:relative; background:var(--surface); border:1px solid var(--line);
+    padding:20px; box-shadow:var(--shadow); transition:border-color .3s}
+  .card::before{content:""; position:absolute; inset:-1px; pointer-events:none; opacity:0;
+    transition:opacity .35s var(--ease); padding:1px;
+    background:conic-gradient(from var(--angle,0deg) at var(--mx,50%) var(--my,50%),
+      transparent 0deg, var(--accent) 40deg, var(--laptop) 80deg, transparent 130deg);
+    -webkit-mask:linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite:xor; mask-composite:exclude}
+  .card:hover::before{opacity:.9}
+  .card::after{content:""; position:absolute; inset:0; pointer-events:none; opacity:0;
+    transition:opacity .35s var(--ease);
+    background:radial-gradient(360px circle at var(--mx,50%) var(--my,50%), var(--accent-soft), transparent 68%)}
+  .card:hover::after{opacity:1}
+  .card > *{position:relative; z-index:1}
+  .card-head{display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:16px}
+  .card-head h3{margin:0; font-size:15px; font-weight:800; letter-spacing:.04em; text-transform:uppercase}
+  .card-head h3 .idx{font-family:var(--mono); font-size:11px; color:var(--accent); margin-right:9px; letter-spacing:.15em}
+  .card-head .hint{font-family:var(--mono); font-size:11px; color:var(--ink3); letter-spacing:.1em; text-transform:uppercase}
+  .reveal{opacity:0; transform:translateY(28px); filter:blur(6px);
+    transition:opacity .8s var(--ease), transform .8s var(--ease), filter .8s var(--ease)}
+  .reveal.in{opacity:1; transform:none; filter:none}
+
+  /* preflight */
+  .checks-list{display:flex; flex-direction:column}
+  .pf{display:grid; grid-template-columns:26px 1fr auto; gap:11px; align-items:start;
+    padding:10px 2px; border-top:1px solid var(--line)}
+  .pf:first-child{border-top:0; padding-top:2px}
+  .pf .ic{width:21px; height:21px; display:grid; place-items:center;
+    font-size:12px; font-weight:800; margin-top:1px; border:1px solid currentColor}
+  .pf.pass .ic{color:var(--live)} .pf.fail .ic{color:var(--red)} .pf.warn .ic{color:var(--amber)}
+  .pf .what{font-size:14px; font-weight:650}
+  .pf .detail{font-size:13px; color:var(--ink2); margin-top:2px; line-height:1.45}
+  .pf .fix{font-size:13px; color:var(--amber); margin-top:2px; line-height:1.45}
+  .pf .val{font-family:var(--mono); font-size:12px; color:var(--ink2); padding-top:3px; white-space:nowrap}
+
+  /* split */
+  .nodes{display:grid; grid-template-columns:1fr 1fr; gap:14px}
+  .node{border:1px solid var(--line); padding:14px; background:var(--bg); transition:border-color .3s, box-shadow .3s}
+  .node.laptop{border-top:3px solid var(--laptop)}
+  .node.phone{border-top:3px solid var(--accent); box-shadow:0 8px 26px var(--accent-soft)}
+  .node .kind{font-family:var(--mono); font-size:11px; font-weight:800; letter-spacing:.22em; text-transform:uppercase}
+  .node.laptop .kind{color:var(--laptop)} .node.phone .kind{color:var(--accent)}
+  .node .name{font-size:16.5px; font-weight:750; letter-spacing:-.01em; margin-top:6px;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .node .spec{font-size:12.5px; color:var(--ink2); margin-top:4px; line-height:1.55}
+  .node .conn{font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:.08em;
+    text-transform:uppercase; margin-top:10px; color:var(--ink3)}
+  .node .conn.on{color:var(--live)}
+  .tether-svg{width:100%; height:52px; display:block; margin-top:2px}
+  .tether-svg path{fill:none; stroke:var(--ink3); stroke-width:2.5; stroke-linecap:square}
+  .tether-svg.live path{stroke:url(#tetherGrad); filter:drop-shadow(0 0 6px var(--accent-glow))}
+  .tether-svg circle{fill:var(--live)}
+  .tether-cap{text-align:center; font-family:var(--mono); font-size:11px; letter-spacing:.14em;
+    text-transform:uppercase; color:var(--ink3); margin-top:-4px}
+  .tether-cap.live{color:var(--live); font-weight:700}
+  .layerbar{display:flex; gap:2px; height:30px; margin-top:16px}
+  .layerbar .s{flex:1 1 0; min-width:2px; background:var(--seg-idle);
+    transition:background .35s var(--ease), transform .2s var(--ease)}
+  .layerbar .s.laptop{background:var(--laptop)}
+  .layerbar .s.phone{background:var(--accent)}
+  .layerbar .s.hot{transform:scaleY(1.24); filter:brightness(1.35); box-shadow:0 0 12px var(--accent-glow)}
+  .legend{display:flex; gap:18px; flex-wrap:wrap; margin-top:12px; font-size:13px; color:var(--ink2)}
+  .legend b{color:var(--ink)}
+  .sw{display:inline-block; width:10px; height:10px; margin-right:6px; vertical-align:-1px}
+  .sw.phone{background:var(--accent)} .sw.laptop{background:var(--laptop)}
+
+  /* stats */
+  .stats{display:grid; grid-template-columns:1.4fr 1fr 1fr; gap:14px}
+  .stat .k{font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:.14em;
+    text-transform:uppercase; color:var(--ink2)}
+  .stat .v{font-size:38px; font-weight:850; letter-spacing:-.03em; line-height:1.05; margin-top:4px;
+    font-variant-numeric:tabular-nums}
+  .stat .v small{font-size:13px; font-weight:650; color:var(--ink2); letter-spacing:0}
+  .stat.hero .v{color:var(--live); text-shadow:0 0 28px var(--live-soft)}
+  #chart{width:100%; height:84px; display:block; margin-top:14px}
+  .chart-cap{display:flex; justify-content:space-between; font-family:var(--mono);
+    font-size:11px; letter-spacing:.1em; text-transform:uppercase; color:var(--ink3); margin-top:5px}
+
+  /* memory */
+  .bar-row{margin-top:15px} .bar-row:first-of-type{margin-top:0}
+  .bar-top{display:flex; justify-content:space-between; align-items:baseline; gap:12px}
+  .bar-top .what{font-size:13.5px; font-weight:650}
+  .bar-top .nums{font-size:12.5px; color:var(--ink2); white-space:nowrap; font-variant-numeric:tabular-nums}
+  .bar-top .nums b{color:var(--ink)}
+  .track{height:8px; background:var(--track); margin-top:7px; overflow:hidden}
+  .fill{height:100%; width:0%; background:var(--ink); transition:width .8s var(--ease)}
+  .fill.laptop{background:var(--laptop)}
+  .fill.accent{background:var(--accent); box-shadow:0 0 10px var(--accent-glow)}
+  .fill.green{background:var(--live)} .fill.hot{background:var(--red)}
+  .sensors{display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:17px}
+  .sensor{border-top:1px solid var(--line); padding-top:12px; display:flex; align-items:baseline; justify-content:space-between}
+  .sensor .k{font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:.12em; text-transform:uppercase; color:var(--ink2)}
+  .sensor .v{font-size:21px; font-weight:800; font-variant-numeric:tabular-nums}
+  .sensor .v small{font-size:12px; color:var(--ink2); font-weight:600}
+
+  /* chat */
+  .chat-card{display:flex; flex-direction:column; min-height:640px}
+  .presets{display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px}
+  .chip{position:relative; overflow:hidden; padding:8px 13px; border:1px solid var(--line);
+    background:var(--bg); font-size:13px; font-weight:600; color:var(--ink2);
+    transition:all .18s var(--ease)}
+  .chip:hover{color:var(--accent); border-color:var(--accent); transform:translateY(-1px)}
+  .chip:active{transform:translateY(1px)}
+  .chat-log{flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:18px;
+    padding:6px 2px 12px; min-height:320px; max-height:56vh}
+  .msg{max-width:92%; animation:rise .38s var(--ease)}
+  @keyframes rise{from{opacity:0; transform:translateY(8px)}}
+  .msg.user{align-self:flex-end}
+  .msg .who{font-family:var(--mono); font-size:11px; font-weight:800; letter-spacing:.16em;
+    text-transform:uppercase; color:var(--laptop); margin-bottom:5px}
+  .msg.assistant .who{color:var(--accent)}
+  .msg.user .who{text-align:right}
+  .msg .body{white-space:pre-wrap; word-break:break-word; line-height:1.62; font-size:15px}
+  .msg.user .body{background:var(--surface2); color:var(--ink); border:1px solid var(--line);
+    border-right:3px solid var(--laptop); padding:11px 15px}
+  .msg.assistant .body{border-left:3px solid var(--accent); padding-left:14px}
+  .msg .meta{font-family:var(--mono); font-size:11px; color:var(--ink3); margin-top:7px; font-variant-numeric:tabular-nums}
+  .caret::after{content:""; display:inline-block; width:8px; height:16px; margin-left:3px;
+    vertical-align:-2px; background:var(--live); animation:pulse 1s ease-in-out infinite}
+  .empty{color:var(--ink2); font-size:14.5px; line-height:1.7; padding:10px 2px}
+  .empty b{color:var(--ink)}
+  .sampling{display:grid; grid-template-columns:1fr 1fr; gap:20px; border-top:1px solid var(--line);
+    padding-top:15px; margin-top:6px}
+  .slider-row label{display:flex; justify-content:space-between; font-family:var(--mono);
+    font-size:11px; font-weight:700; letter-spacing:.12em; text-transform:uppercase; color:var(--ink2)}
+  .slider-row label output{color:var(--accent); font-variant-numeric:tabular-nums}
+  input[type="range"]{width:100%; margin:9px 0 2px; accent-color:var(--accent); height:22px; cursor:pointer}
+  .slider-hint{font-size:11.5px; color:var(--ink3); display:flex; justify-content:space-between}
+  .chat-input{display:flex; gap:10px; margin-top:14px}
+  .chat-input input[type="text"]{flex:1; min-width:0; background:var(--bg); border:1px solid var(--line);
+    color:var(--ink); padding:13px 16px; font-size:15px; font-family:var(--sans);
+    transition:border-color .2s, box-shadow .2s}
+  .chat-input input[type="text"]::placeholder{color:var(--ink3)}
+  .chat-input input[type="text"]:focus{border-color:var(--accent); outline:none;
+    box-shadow:0 0 0 3px var(--accent-soft)}
+
+  /* tools + log */
+  .bottom{display:grid; grid-template-columns:1fr 1.25fr; gap:18px; margin-top:18px; align-items:start}
+  .tool-btns{display:flex; gap:9px; flex-wrap:wrap}
+  .tool-out{margin-top:15px; font-size:14px; line-height:1.6}
+  .tool-out:empty{display:none}
+  .verdict{display:flex; align-items:center; gap:13px; flex-wrap:wrap}
+  .verdict .big{font-size:21px; font-weight:850; letter-spacing:-.02em; text-transform:uppercase}
+  .verdict .big.ok{color:var(--live)} .verdict .big.bad{color:var(--red)} .verdict .big.warn{color:var(--amber)}
+  .doctor-list{margin-top:12px}
+  .log{font-family:var(--mono); font-size:12px; line-height:1.8; height:178px; overflow-y:auto}
+  .log .ln{color:var(--ink2); white-space:pre-wrap; word-break:break-word}
+  .log .ln .ts{color:var(--ink3)}
+  .log .ln.ok{color:var(--live)} .log .ln.err{color:var(--red)} .log .ln.act{color:var(--accent)}
+  .log .ln b{color:var(--ink); font-weight:650}
+  ::-webkit-scrollbar{width:9px; height:9px}
+  ::-webkit-scrollbar-thumb{background:var(--line); border:2px solid var(--bg)}
+  ::-webkit-scrollbar-track{background:transparent}
+  .spark{position:fixed; z-index:90; width:3px; height:3px; pointer-events:none}
+
+  /* overlays */
+  .overlay{position:fixed; inset:0; z-index:80; display:none}
+  .overlay.open{display:block}
+  .palette-back{position:absolute; inset:0; background:rgba(5,5,6,.6); backdrop-filter:blur(5px)}
+  .palette{position:relative; max-width:560px; margin:12vh auto 0; background:var(--surface);
+    border:1px solid var(--line); box-shadow:0 30px 80px rgba(0,0,0,.5);
+    overflow:hidden; animation:pop .26s var(--ease)}
+  @keyframes pop{from{opacity:0; transform:translateY(12px) scale(.985)}}
+  .palette input{width:100%; border:0; background:transparent; color:var(--ink);
+    font-size:17px; padding:18px 20px; font-family:var(--sans); outline:none}
+  .palette .items{border-top:1px solid var(--line); max-height:340px; overflow-y:auto; padding:7px}
+  .palette .item{display:flex; align-items:center; gap:12px; width:100%; text-align:left; border:0;
+    background:transparent; padding:11px 13px; font-size:14.5px; font-weight:600; transition:background .15s, color .15s}
+  .palette .item .sub{margin-left:auto; font-family:var(--mono); font-size:11px; color:var(--ink3)}
+  .palette .item.sel{background:var(--accent); color:var(--accent-ink)}
+  .palette .item.sel .sub{color:var(--accent-ink)}
+  .palette .none{padding:16px; color:var(--ink2); font-size:14px}
+  .presenter{position:absolute; inset:0; overflow-y:auto; padding:5vh 6vw;
+    background:var(--bg);
+    background:color-mix(in srgb, var(--bg) 84%, transparent)}
+  .presenter .p-top{display:flex; align-items:center; gap:14px; flex-wrap:wrap}
+  .presenter .p-model{font-family:var(--mono); font-size:13px; color:var(--ink2)}
+  .presenter .p-exit{margin-left:auto}
+  .presenter .p-tps{font-size:min(19vw,190px); font-weight:850; letter-spacing:-.045em; line-height:.95;
+    color:var(--live); text-shadow:0 0 64px var(--live-soft);
+    font-variant-numeric:tabular-nums; margin-top:3vh}
+  .presenter .p-tps small{font-size:.16em; color:var(--ink2); font-weight:650; letter-spacing:.1em; text-transform:uppercase}
+  .presenter .p-sub{font-size:clamp(16px,2.4vw,24px); color:var(--ink2); margin-top:12px; font-weight:600; max-width:900px}
+  .presenter .p-sub b{color:var(--ink)}
+  .presenter .layerbar{height:46px; margin-top:4vh}
+  .presenter .p-chat{margin-top:4vh; max-width:880px}
+  .presenter .p-last{font-size:clamp(17px,2.2vw,23px); line-height:1.6; white-space:pre-wrap; word-break:break-word;
+    border-left:4px solid var(--accent); padding-left:18px}
+  .presenter .p-last:empty{border-left:0; padding-left:0}
+  .presenter .p-input{display:flex; gap:12px; margin-top:26px; max-width:880px}
+  .presenter .p-input input{flex:1; min-width:0; background:var(--surface); border:1px solid var(--line);
+    color:var(--ink); padding:16px 20px; font-size:17px; font-family:var(--sans)}
+  .presenter .p-input input:focus{border-color:var(--accent); outline:none; box-shadow:0 0 0 3px var(--accent-soft)}
+
+  @media (max-width:980px){
+    .main{grid-template-columns:1fr}
+    .bottom{grid-template-columns:1fr}
+    .chat-card{min-height:0}
+    .chat-log{max-height:50vh}
+    .hero{min-height:88vh}
+  }
+  @media (max-width:560px){
+    .wrap{padding:6px 14px 30px}
+    .brand .tag{display:none}
+    .running-model{display:none}
+    .stats{grid-template-columns:1fr 1fr}
+    .stat.hero{grid-column:1 / -1}
+    .sampling{grid-template-columns:1fr; gap:12px}
+    .nodes{grid-template-columns:1fr 1fr; gap:10px}
+    .node .name{font-size:14.5px}
+    .icon-btn .lbl{display:none}
+    .seg button{padding:10px 15px}
+    .hero-bar,.hero-inner,.scroll-cue{padding-left:14px; padding-right:14px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important}
+    .reveal{opacity:1; transform:none; filter:none}
+    .word{opacity:1; transform:none; filter:none}
+  }
+  /* Batch D hardening */
+  .fit-dot{display:inline-block;width:7px;height:7px;margin-left:7px;vertical-align:2px;background:var(--ink3);border-radius:0}
+  .fit-dot.ok{background:var(--lime,#A3E635)}
+  .fit-dot.bad{background:var(--red,#FF4D00)}
+  .stale-banner{position:fixed;top:0;left:0;right:0;z-index:90;padding:9px 16px;text-align:center;
+    background:#3a1408;color:#ffb59d;font-family:var(--mono);font-size:12.5px;letter-spacing:.04em}
+  body.stale .wrap,body.stale .hero{opacity:.72}
+  .p-q{font-size:clamp(15px,2vw,20px);color:var(--ink2);font-weight:650;margin-bottom:10px}
+  .p-q:not(:empty)::before{content:"You asked: ";color:var(--ink3);font-weight:500}
+  body.demo-safe #silk,body.demo-safe #heroCanvas,body.demo-safe .bg-grain{display:none!important}
+  #btnStopGen[hidden]{display:none}
+</style>
+</head>
+<body>
+<div id="staleBanner" class="stale-banner" hidden>Backend unreachable — numbers below may be stale. Retrying…</div>
+<canvas id="silk" aria-hidden="true"></canvas>
+<div class="bg-grain" aria-hidden="true"></div>
+<div class="page">
+  <section class="hero" aria-label="TetherFlow hero">
+    <canvas id="heroCanvas" aria-hidden="true"></canvas>
+    <div class="hero-fade" aria-hidden="true"></div>
+    <div class="hero-bar">
+      <div class="brand">
+        <div class="mark" aria-hidden="true"><i class="a"></i><span class="link"></span><i class="b"></i></div>
+        <div>
+          <div class="name">TETHERFLOW</div>
+          <div class="tag">ONE MODEL · TWO DEVICES · ZERO CLOUD</div>
+        </div>
+      </div>
+      <span class="status down" id="statusPill" aria-live="polite"><span class="dot"></span><span id="pillText">Down</span></span>
+      <button class="icon-btn" id="btnPalette" type="button"><span class="lbl">Commands</span><kbd>Ctrl K</kbd></button>
+      <button class="icon-btn" id="btnPresenter" type="button"><span class="lbl">Presenter</span></button>
+      <button class="icon-btn" id="btnTheme" type="button"><span class="lbl" id="themeLbl">Paper</span></button>
+      <button class="icon-btn" id="btnDemo" type="button" title="Kills effects, forces Ink + 14B"><span class="lbl" id="demoLbl">Demo-safe</span></button>
+    </div>
+    <div class="hero-inner">
+      <div class="eyebrow">LLM split across USB</div>
+      <h1 class="title"><span id="titleTether">Tether</span><span class="flow" id="titleFlow">Flow</span></h1>
+      <p class="hero-sub" id="heroSub">Your <b>laptop</b> cannot hold this model. Your <span class="o">phone</span>, sitting on the desk, holds the rest — layers compute on both, tokens cross the cable. <b>No cloud. No root. No app.</b></p>
+      <div class="controls">
+        <div class="model-pick">
+          <select class="model-select" id="modelSelect" aria-label="Model to start">
+            <option value="3B">3B</option>
+          </select>
+          <button class="btn add-folder" id="btnAddFolder" type="button" title="Add a folder of .gguf models from anywhere on disk">+ Folder</button>
+          <button class="btn add-folder" id="btnForceSplit" type="button" aria-pressed="false" title="Force phone layers even when the model fits the laptop (demo proof). Off = laptop-only at native speed when it fits.">Force split</button>
+          <button class="btn add-folder" id="btnSpec" type="button" aria-pressed="false" title="Speculative decoding: 0.5B draft model on the laptop GPU guesses tokens, the big model verifies. Needs the draft .gguf in models/.">Guess model</button>
+        </div>
+        <button class="btn primary" id="btnStart" type="button">Start</button>
+        <button class="btn" id="btnStop" type="button">Stop</button>
+        <span class="preflight-summary" id="pfSummary"><span class="dot"></span><span id="pfSummaryText">Checking…</span></span>
+        <span class="running-model" id="modelLine"></span>
+      </div>
+    </div>
+    <button class="scroll-cue" id="scrollCue" type="button">The stack <span class="line"></span> scroll</button>
+  </section>
+
+  <div class="wrap" id="stack">
+    <div class="stack-head reveal">
+      <span class="idx">00 /</span>
+      <h2 class="decrypt" data-text="The stack">The stack</h2>
+      <span class="hint">preflight · split · performance · chat</span>
+    </div>
+    <div class="main">
+      <div class="col">
+        <section class="card reveal" aria-label="Preflight checklist">
+          <div class="card-head"><h3><span class="idx">01</span>Preflight</h3><span class="hint" id="pfHint">before you start</span></div>
+          <div class="checks-list" id="pfList"></div>
+        </section>
+
+        <section class="card reveal" aria-label="Devices and layer split">
+          <div class="card-head"><h3><span class="idx">02</span>The split</h3><span class="hint" id="modeHint">idle</span></div>
+          <div class="nodes">
+            <div class="node laptop">
+              <div class="kind">Laptop</div>
+              <div class="name" id="laptopName">—</div>
+              <div class="spec" id="laptopSpec">Waiting for devices…</div>
+              <div class="conn" id="laptopConn">—</div>
+            </div>
+            <div class="node phone">
+              <div class="kind">Phone</div>
+              <div class="name" id="phoneName">—</div>
+              <div class="spec" id="phoneSpec">Waiting for devices…</div>
+              <div class="conn" id="phoneConn">—</div>
+            </div>
+          </div>
+          <svg class="tether-svg" id="tetherSvg" viewBox="0 0 400 52" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="tetherGrad" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0" stop-color="#5B8DEF"></stop>
+                <stop offset="0.5" stop-color="#A3E635"></stop>
+                <stop offset="1" stop-color="#FF4D00"></stop>
+              </linearGradient>
+            </defs>
+            <path id="tetherPath" d="M 8 10 Q 200 44 392 10"></path>
+            <g id="tetherDots"></g>
+          </svg>
+          <div class="tether-cap" id="tetherCap">USB tether</div>
+          <div class="layerbar" id="layerBar" aria-label="Model layers split across devices"></div>
+          <div class="legend">
+            <span><span class="sw phone"></span>Phone <b id="phoneLayers">—</b></span>
+            <span><span class="sw laptop"></span>Laptop <b id="laptopLayers">—</b></span>
+            <span id="phoneShare"></span>
+          </div>
+        </section>
+
+        <section class="card reveal" aria-label="Live performance">
+          <div class="card-head"><h3><span class="idx">03</span>Performance</h3><span class="hint">live</span></div>
+          <div class="stats">
+            <div class="stat hero"><div class="k">Tokens / sec</div><div class="v" id="statTps">—</div></div>
+            <div class="stat"><div class="k">First token</div><div class="v" id="statTtft">—</div></div>
+            <div class="stat"><div class="k">Tokens total</div><div class="v" id="statTokens">—</div></div>
+          </div>
+          <canvas id="chart" width="820" height="168" aria-label="Tokens per second history"></canvas>
+          <div class="chart-cap"><span>tok/s history</span><span id="chartPeak">peak —</span></div>
+        </section>
+
+        <section class="card reveal" aria-label="Memory and phone sensors">
+          <div class="card-head"><h3><span class="idx">04</span>Memory</h3><span class="hint">used / total</span></div>
+          <div id="ramBars"></div>
+          <div class="sensors">
+            <div class="sensor"><span class="k">Phone temp</span><span class="v" id="phoneTemp">—</span></div>
+            <div class="sensor"><span class="k">Battery</span><span class="v" id="phoneBatt">—</span></div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col">
+        <section class="card chat-card reveal" aria-label="Chat with the model">
+          <div class="card-head"><h3><span class="idx">05</span>Chat</h3><span class="hint">streams token by token</span></div>
+          <div class="presets" id="presets">
+            <button class="chip" type="button" data-prompt="Explain how you are running across two devices right now, in simple words.">Where are you running?</button>
+            <button class="chip" type="button" data-prompt="Explain quantum entanglement like I am twelve years old.">Explain it simply</button>
+            <button class="chip" type="button" data-prompt="Write a haiku about a phone and a laptop thinking together.">Write a haiku</button>
+            <button class="chip" type="button" data-prompt="Write a Python function that returns the nth Fibonacci number, with a one-line explanation.">Write some code</button>
+            <button class="chip" type="button" data-prompt="Tell me a tiny story, under 100 words, about a lighthouse keeper and a storm.">Tiny story</button>
+          </div>
+          <div class="chat-log" id="chatLog">
+            <div class="empty" id="chatEmpty">
+              <b>Nothing here yet.</b> Press <b>Start</b> up top, wait for the status to turn green,
+              then ask anything. Replies stream in as they are generated — part of the
+              thinking happens on your phone.
+            </div>
+          </div>
+          <div class="sampling">
+            <div class="slider-row">
+              <label for="tempRange">Creativity <output id="tempOut">0.70</output></label>
+              <input type="range" id="tempRange" min="0" max="2" step="0.05" value="0.7">
+              <div class="slider-hint"><span>precise</span><span>wild</span></div>
+            </div>
+            <div class="slider-row">
+              <label for="tokRange">Reply length <output id="tokOut">256 tokens</output></label>
+              <input type="range" id="tokRange" min="64" max="2048" step="64" value="256">
+              <div class="slider-hint"><span>short</span><span>long</span></div>
+            </div>
+          </div>
+          <div class="chat-input">
+            <input id="chatInput" type="text" maxlength="8000" placeholder="Ask the model…" autocomplete="off" aria-label="Message to the model">
+            <button class="btn primary" id="btnSend" type="button">Send</button>
+            <button class="btn" id="btnStopGen" type="button" hidden>Stop</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div class="bottom">
+      <section class="card reveal" aria-label="Tools">
+        <div class="card-head"><h3><span class="idx">06</span>Tools</h3><span class="hint">health · fit · memory</span></div>
+        <div class="tool-btns">
+          <button class="btn" id="btnDoctor" type="button">Check health</button>
+          <button class="btn" id="btnFit" type="button">Check fit</button>
+          <button class="btn" id="btnRam" type="button">Free RAM</button>
+        </div>
+        <div class="tool-out" id="toolOut"></div>
+      </section>
+      <section class="card reveal" aria-label="Activity">
+        <div class="card-head"><h3><span class="idx">07</span>Activity</h3><span class="hint">plain English</span></div>
+        <div class="log" id="logBox" aria-live="polite"></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="paletteOverlay" role="dialog" aria-label="Command palette">
+  <div class="palette-back" id="paletteBack"></div>
+  <div class="palette">
+    <input id="paletteInput" type="text" placeholder="Type a command…" autocomplete="off" aria-label="Command search">
+    <div class="items" id="paletteItems"></div>
+  </div>
+</div>
+
+<div class="overlay" id="folderOverlay" role="dialog" aria-label="Add model folder">
+  <div class="palette-back" id="folderBack"></div>
+  <div class="folder-box">
+    <div class="folder-head">
+      <strong>Add model folder</strong>
+      <span class="folder-path" id="folderPath">pick a drive</span>
+      <button class="btn" id="btnFolderUp" type="button">Up</button>
+    </div>
+    <div class="folder-list" id="folderList"></div>
+    <div class="folder-foot">
+      <span class="hint" id="folderHint">Any .gguf in the folder joins the dropdown. Nothing is copied.</span>
+      <button class="btn primary" id="btnFolderUse" type="button" style="margin-left:auto">Use this folder</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="presenterOverlay" role="dialog" aria-label="Presenter mode">
+  <div class="presenter">
+    <div class="p-top">
+      <div class="mark" aria-hidden="true"><i class="a"></i><span class="link"></span><i class="b"></i></div>
+      <strong style="font-size:17px; letter-spacing:.14em">TETHERFLOW</strong>
+      <span class="p-model" id="pModel"></span>
+      <span class="status down" id="pStatus"><span class="dot"></span><span id="pStatusText">Down</span></span>
+      <button class="btn" id="btnPStart" type="button">Start</button>
+      <button class="btn" id="btnPStop" type="button">Stop</button>
+      <button class="btn p-exit" id="btnExitPresenter" type="button">Exit · Esc</button>
+    </div>
+    <div class="p-tps"><span id="pTps">—</span> <small>tokens / sec</small></div>
+    <div class="p-sub" id="pSub">Press Start on the dashboard to bring the stack up.</div>
+    <div class="layerbar" id="pLayerBar" aria-hidden="true"></div>
+    <div class="legend">
+      <span><span class="sw phone"></span>Phone <b id="pPhoneLayers">—</b></span>
+      <span><span class="sw laptop"></span>Laptop <b id="pLaptopLayers">—</b></span>
+    </div>
+    <div class="p-chat">
+      <div class="p-q" id="pQuestion"></div>
+      <div class="p-last" id="pLast"></div>
+      <div class="p-input">
+        <input id="pChatInput" type="text" maxlength="8000" placeholder="Ask the model…" autocomplete="off" aria-label="Message to the model, presenter mode">
+        <button class="btn primary" id="btnPSend" type="button">Send</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+
+  const $ = (id) => document.getElementById(id);
+  const chatLog = $("chatLog"), chatInput = $("chatInput"), logBox = $("logBox");
+  let currentStatus = "down";
+  let selectedModel = "3B";
+  let startTimer = null;
+  let tokHistory = [];
+  let generating = false;
+  let layerSegs = [], pLayerSegs = [], sweepTimer = null, sweepIdx = 0;
+  let ramCloseArmed = false;
+  let pf = { backend: null, phone: null, fit: null, doctor: null };
+  let lastDevices = [], lastMetrics = null;
+  let displayedTps = 0, targetTps = 0, tpsTween = null;
+  let DEMO_SAFE = false;
+  let forceSplit = false;
+  try { forceSplit = localStorage.getItem("tf-force-split") === "1"; } catch (_) {}
+  let specOn = false;
+  try { specOn = localStorage.getItem("tf-spec") === "1"; } catch (_) {}
+  let chatHistory = [], chatAbort = null;
+  const _inflight = {};
+  function guarded(name, fn){
+    return async (...a) => {
+      if (_inflight[name]) return null;
+      _inflight[name] = true;
+      try { return await fn(...a); } finally { _inflight[name] = false; }
+    };
+  }
+
+  function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+  function fmt(n, d){ return (n == null || isNaN(n)) ? "—" : Number(n).toFixed(d == null ? 1 : d); }
+  function nowTs(){ const d = new Date(); return [d.getHours(), d.getMinutes(), d.getSeconds()].map((x) => String(x).padStart(2, "0")).join(":"); }
+  function log(text, cls){
+    const ln = document.createElement("div");
+    ln.className = "ln" + (cls ? " " + cls : "");
+    ln.innerHTML = '<span class="ts">' + nowTs() + "</span>  " + text;
+    logBox.appendChild(ln);
+    while (logBox.children.length > 80) logBox.removeChild(logBox.firstChild);
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+  function logError(err){
+    const msg = err && err.message ? err.message : String(err);
+    const fix = err && err.fix ? " Fix: " + err.fix : "";
+    log("<b>Error:</b> " + esc(msg) + esc(fix), "err");
+  }
+  async function api(path, opts){
+    // Timeout + abort (audit: a hung backend piled polls up forever and
+    // could resolve out of order, flipping status backwards).
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), (opts && opts.timeout) || 10000);
+    try {
+      const res = await fetch(path, Object.assign(
+        { headers: { "Content-Type": "application/json" }, signal: ctrl.signal }, opts || {}));
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw body;
+      return body;
+    } catch (e) {
+      if (e && e.name === "AbortError")
+        throw { error: "TF-API-000", message: "Backend did not answer in time.", fix: "Check the uvicorn terminal." };
+      throw e;
+    } finally { clearTimeout(timer); }
+  }
+
+  /* ---------- theme ---------- */
+  function setTheme(t, persist){
+    document.documentElement.setAttribute("data-theme", t);
+    $("themeLbl").textContent = t === "paper" ? "Ink" : "Paper";
+    if (persist !== false) { try { localStorage.setItem("tf-theme", t); } catch (_) {} }
+    drawChart();
+  }
+  try {
+    const saved = localStorage.getItem("tf-theme");
+    if (saved === "ink" || saved === "paper") setTheme(saved);
+  } catch (_) {}
+  $("btnTheme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    setTheme(cur === "paper" ? "ink" : "paper");
+    log("Theme: <b>" + (cur === "paper" ? "Ink" : "Paper") + "</b>");
+  });
+
+  /* ---------- model dropdown (any .gguf, any folder) ---------- */
+  let modelFiles = [];
+  function selectModel(m, announce){
+    selectedModel = m;
+    const sel = $("modelSelect");
+    if (sel && [...sel.options].some((o) => o.value === m)) sel.value = m;
+    try { localStorage.setItem("tf-model", m); } catch (_) {}
+    if (typeof ACTIONS !== "undefined" && ACTIONS[0]) ACTIONS[0].sub = m;
+    if (announce) log("Model to start: <b>" + esc(m) + "</b>");
+    refreshFit();
+  }
+  let modelListSig = "";
+  async function refreshModelList(){
+    if (document.activeElement === $("modelSelect")) return; // never snap shut under a judge
+    try {
+      const models = await api("/api/models");
+      const sig = (models || []).map((m) => m.file + ":" + m.fit).join("|");
+      if (sig === modelListSig && modelFiles.length) return;
+      modelListSig = sig;
+      modelFiles = models || [];
+      const sel = $("modelSelect");
+      const keep = selectedModel;
+      sel.innerHTML = "";
+      if (!modelFiles.length){
+        const o = document.createElement("option");
+        o.value = "3B"; o.textContent = "No models found — add a folder";
+        sel.appendChild(o);
+        return;
+      }
+      for (const m of modelFiles){
+        const o = document.createElement("option");
+        o.value = m.file;
+        const dot = m.fit === "does_not_fit" ? "✕ " : m.fit === "unknown" ? "? " : "● ";
+        o.textContent = dot + m.file + " · " + m.size_gb + " GB";
+        o.title = (m.folder || "") + " — " + (m.reason || m.fit || "");
+        sel.appendChild(o);
+      }
+      const match = modelFiles.find((m) => m.file === keep)
+        || modelFiles.find((m) => (m.file || "").includes(keep))
+        || modelFiles[0];
+      if (match && match.file !== keep) selectModel(match.file, false);
+      else sel.value = keep;
+    } catch (_) { /* list is decoration until start */ }
+  }
+  $("modelSelect").addEventListener("change", (e) => selectModel(e.target.value, true));
+
+  /* ---------- add-folder browser ---------- */
+  let folderHere = "", folderParent = null, folderCount = 0;
+  async function browseFolder(path){
+    try {
+      const data = await api("/api/folders?path=" + encodeURIComponent(path || ""));
+      folderHere = data.path || "";
+      folderParent = data.parent;
+      folderCount = data.gguf_count || 0;
+      $("folderPath").textContent = folderHere || "pick a drive";
+      $("btnFolderUp").disabled = folderParent === null;
+      $("btnFolderUse").disabled = !folderHere;
+      $("folderHint").textContent = folderHere
+        ? folderCount + " .gguf file(s) in this folder. Nothing is copied."
+        : "Any .gguf in the folder joins the dropdown. Nothing is copied.";
+      const list = $("folderList");
+      list.innerHTML = "";
+      if (!data.entries.length){
+        list.innerHTML = '<div class="none" style="padding:16px;color:var(--ink2)">No subfolders here.</div>';
+      }
+      for (const e of data.entries){
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "folder-item";
+        b.innerHTML = "<span>" + esc(e.name) + "</span>" +
+          (e.gguf_count ? '<span class="sub">' + e.gguf_count + " .gguf</span>" : "");
+        b.addEventListener("click", () => browseFolder(e.path));
+        list.appendChild(b);
+      }
+    } catch (err) {
+      log("Folder browse failed: " + esc(err.message || err), "err");
+    }
+  }
+  function openFolderPicker(){
+    $("folderOverlay").classList.add("open");
+    browseFolder("");
+  }
+  function closeFolderPicker(){ $("folderOverlay").classList.remove("open"); }
+  $("btnAddFolder").addEventListener("click", openFolderPicker);
+  $("folderBack").addEventListener("click", closeFolderPicker);
+  $("btnFolderUp").addEventListener("click", () => browseFolder(folderParent || ""));
+  $("btnFolderUse").addEventListener("click", async () => {
+    if (!folderHere) return;
+    try {
+      const r = await api("/api/models/folder", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({folder: folderHere}),
+      });
+      log("Folder added: <b>" + esc(r.folder) + "</b> (" + r.gguf_count + " models)", "ok");
+      closeFolderPicker();
+      await refreshModelList();
+    } catch (err) {
+      log("Add folder failed: " + esc(err.message || err), "err");
+    }
+  });
+
+  /* ---------- status ---------- */
+  function setStatus(status){
+    currentStatus = status;
+    const label = { down: "Down", starting: "Starting", up: "Up", failed: "Failed" }[status] || status;
+    for (const [pill, txt] of [[$("statusPill"), $("pillText")], [$("pStatus"), $("pStatusText")]]){
+      pill.className = "status " + status;
+      txt.textContent = label;
+    }
+    $("btnStart").disabled = (status === "starting" || status === "up");
+    $("btnStop").disabled = (status === "starting" || status === "down");
+    $("btnPStart").disabled = $("btnStart").disabled;
+    $("btnPStop").disabled = $("btnStop").disabled;
+    $("tetherSvg").classList.toggle("live", status === "up");
+    const cap = $("tetherCap");
+    cap.classList.toggle("live", status === "up");
+    cap.textContent = status === "up" ? "Tokens crossing USB" : status === "starting" ? "Connecting…" : "USB tether";
+    renderPreflightSummary();
+  }
+  let statusFails = 0;
+  async function refreshStatus(){
+    try {
+      const st = await api("/api/status");
+      statusFails = 0;
+      pf.backend = true;
+      $("staleBanner").hidden = true;
+      document.body.classList.remove("stale");
+      const job = st.job;
+      if (job && job.status === "starting") setStatus("starting");
+      else if (st.status === "up" && st.health_ok) setStatus("up");
+      else if (st.status === "failed" || (job && job.status === "failed")) setStatus("failed");
+      else setStatus("down");
+      $("modelLine").textContent = st.model || "";
+      $("modelLine").title = st.model || "";
+      $("pModel").textContent = st.model || "";
+      return st;
+    } catch (e) {
+      statusFails += 1;
+      pf.backend = false;
+      $("staleBanner").hidden = false;
+      document.body.classList.add("stale");
+      // One dropped poll must not declare a live stack down (audit2 H5).
+      if (statusFails >= 2) setStatus("down");
+      renderPreflight();
+      return null;
+    }
+  }
+
+  /* ---------- preflight ---------- */
+  async function refreshFit(){
+    const m = selectedModel;
+    try {
+      const fit = await api("/api/fit?model=" + encodeURIComponent(m));
+      if (m !== selectedModel) return; // stale response for old model
+      pf.fit = fit;
+    }
+    catch (e) {
+      if (m !== selectedModel) return;
+      pf.fit = { fit: "does_not_fit", reason: (e && e.message) || "Fit check failed.", total_layers: 0, assignments: [] };
+    }
+    renderPreflight();
+    if (pf.fit && pf.fit.total_layers && currentStatus !== "up"){
+      const phone = (pf.fit.assignments || []).filter((a) => a.device === "phone")
+        .reduce((x, a) => x + (Number(a.layer_count) || 0), 0);
+      renderLayerMap(phone, pf.fit.total_layers, true);
+    }
+  }
+  async function refreshDoctor(){
+    try { pf.doctor = await api("/api/doctor"); } catch (e) { pf.doctor = null; }
+    renderPreflight();
+  }
+  function pfItems(){
+    const phone = lastDevices.find((d) => d.type === "phone");
+    const items = [];
+    items.push({
+      state: pf.backend === null ? "warn" : pf.backend ? "pass" : "fail",
+      what: "Backend reachable",
+      detail: pf.backend ? "Dashboard is talking to the TetherFlow backend." : "Cannot reach the backend on 127.0.0.1:8000.",
+      fix: pf.backend ? "" : "Start it: python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000",
+      val: pf.backend ? "ok" : "—",
+    });
+    const phoneOn = phone && phone.connection === "connected";
+    items.push({
+      state: phoneOn ? "pass" : "fail",
+      what: "Phone connected",
+      detail: phoneOn ? (phone.model || "Phone") + " via " + (phone.transport || "adb") + ", " + fmt(phone.free_ram_gb) + " GB free."
+        : phone ? "Phone seen but " + phone.connection + "." : "No phone detected over USB.",
+      fix: phoneOn ? "" : "Plug in the cable, turn on USB debugging, tap Allow on the phone.",
+      val: phoneOn ? fmt(phone.free_ram_gb) + " GB free" : "—",
+    });
+    const fit = pf.fit;
+    items.push({
+      state: !fit ? "warn" : fit.fit === "does_not_fit" ? "fail" : "pass",
+      what: selectedModel + " model fits",
+      detail: !fit ? "Checking…" : fit.fit === "fits_split" ? "Fits split across phone + laptop. " + (fit.reason || "")
+        : fit.fit === "fits_laptop" ? "Fits on the laptop; phone still takes a share so the run crosses USB."
+        : (fit.reason || "Does not fit the available RAM."),
+      fix: fit && fit.fit === "does_not_fit" ? "Free RAM below, or pick a smaller model." : "",
+      val: fit && fit.total_layers ? fit.total_layers + " layers" : "—",
+    });
+    const doc = pf.doctor;
+    const firstBad = doc && doc.checks ? doc.checks.find((c) => c.status !== "PASS") : null;
+    items.push({
+      state: !doc ? "warn" : doc.passed === doc.total ? "pass" : "fail",
+      what: "Health checks",
+      detail: !doc ? "Running the 11 checks…" : doc.passed === doc.total
+        ? "All " + doc.total + " checks pass — binaries, ports, GPU, state."
+        : firstBad ? firstBad.name + ": " + (firstBad.detail || "failed") : "Some checks failed.",
+      fix: doc && doc.passed !== doc.total ? "Open Check health below for the full list." : "",
+      val: doc ? doc.passed + "/" + doc.total : "—",
+    });
+    return items;
+  }
+  function renderPreflight(){
+    const items = pfItems();
+    $("pfList").innerHTML = items.map((it) =>
+      '<div class="pf ' + it.state + '"><div class="ic">' + (it.state === "pass" ? "✓" : it.state === "warn" ? "…" : "!") + "</div>" +
+      '<div><div class="what">' + esc(it.what) + '</div><div class="detail">' + esc(it.detail) + "</div>" +
+      (it.fix ? '<div class="fix">' + esc(it.fix) + "</div>" : "") + "</div>" +
+      '<div class="val">' + esc(it.val) + "</div></div>"
+    ).join("");
+    renderPreflightSummary(items);
+  }
+  function renderPreflightSummary(items){
+    const sum = $("pfSummary"), txt = $("pfSummaryText");
+    if (currentStatus === "up"){ sum.className = "preflight-summary ok"; txt.textContent = "Running"; return; }
+    if (currentStatus === "starting"){ sum.className = "preflight-summary warn"; txt.textContent = "Starting…"; return; }
+    const list = items || pfItems();
+    const bad = list.filter((i) => i.state === "fail").length;
+    const warn = list.filter((i) => i.state === "warn").length;
+    if (bad === 0 && warn === 0){ sum.className = "preflight-summary ok"; txt.textContent = "Ready to start"; }
+    else if (bad === 0){ sum.className = "preflight-summary warn"; txt.textContent = "Checking…"; }
+    else { sum.className = "preflight-summary warn"; txt.textContent = bad + (bad === 1 ? " thing" : " things") + " to fix"; }
+    $("pfHint").textContent = currentStatus === "up" ? "all green" : "before you start";
+  }
+
+  /* ---------- elastic tether + token flow ---------- */
+  const tetherPath = $("tetherPath"), tetherDots = $("tetherDots");
+  let sag = 46, dots = [], lastSpawn = 0;
+  function tetherFrame(ts){
+    // Governor: idle page = slow tick, not 60fps geometry (audit).
+    if (document.hidden || DEMO_SAFE ||
+        (currentStatus === "down" && !generating && dots.length === 0)){
+      setTimeout(() => requestAnimationFrame(tetherFrame), 400);
+      return;
+    }
+    const target = currentStatus === "up" ? 30 : currentStatus === "starting" ? 38 : 46;
+    const wobble = currentStatus === "up" ? Math.sin(ts / 420) * (generating ? 5 : 2) : 0;
+    sag += (target + wobble - sag) * 0.07;
+    tetherPath.setAttribute("d", "M 8 10 Q 200 " + sag.toFixed(1) + " 392 10");
+    const interval = generating ? 85 : currentStatus === "up" ? 850 : Infinity;
+    if (ts - lastSpawn > interval && dots.length < 26){
+      lastSpawn = ts;
+      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      c.setAttribute("r", generating ? "4" : "3");
+      tetherDots.appendChild(c);
+      dots.push({ el: c, t: 0, speed: generating ? 0.011 : 0.006 });
+    }
+    const len = tetherPath.getTotalLength();
+    dots = dots.filter((d) => {
+      d.t += d.speed;
+      if (d.t >= 1){ d.el.remove(); return false; }
+      const p = tetherPath.getPointAtLength(d.t * len);
+      d.el.setAttribute("cx", p.x); d.el.setAttribute("cy", p.y);
+      d.el.setAttribute("opacity", String(Math.sin(d.t * Math.PI)));
+      return true;
+    });
+    requestAnimationFrame(tetherFrame);
+  }
+  requestAnimationFrame(tetherFrame);
+
+  /* ---------- layer map ---------- */
+  function buildSegs(bar, phoneLayers, totalLayers){
+    bar.innerHTML = "";
+    const segs = [];
+    for (let i = 0; i < totalLayers; i++){
+      const s = document.createElement("div");
+      s.className = "s " + (i < phoneLayers ? "phone" : "laptop");
+      s.title = "Layer " + (i + 1) + " — " + (i < phoneLayers ? "phone" : "laptop");
+      bar.appendChild(s);
+      segs.push(s);
+    }
+    return segs;
+  }
+  function renderLayerMap(phoneLayers, totalLayers, planned){
+    if (!totalLayers || totalLayers <= 0){
+      layerSegs = buildSegs($("layerBar"), 0, 36);
+      layerSegs.forEach((s) => { s.className = "s"; });
+      pLayerSegs = buildSegs($("pLayerBar"), 0, 36);
+      pLayerSegs.forEach((s) => { s.className = "s"; });
+      $("phoneLayers").textContent = "—"; $("laptopLayers").textContent = "—";
+      $("pPhoneLayers").textContent = "—"; $("pLaptopLayers").textContent = "—";
+      $("phoneShare").textContent = "";
+      return;
+    }
+    const laptopLayers = totalLayers - phoneLayers;
+    if (layerSegs.length !== totalLayers) layerSegs = buildSegs($("layerBar"), phoneLayers, totalLayers);
+    else layerSegs.forEach((s, i) => { s.className = "s " + (i < phoneLayers ? "phone" : "laptop"); });
+    if (pLayerSegs.length !== totalLayers) pLayerSegs = buildSegs($("pLayerBar"), phoneLayers, totalLayers);
+    else pLayerSegs.forEach((s, i) => { s.className = "s " + (i < phoneLayers ? "phone" : "laptop"); });
+    $("phoneLayers").textContent = phoneLayers + " layers";
+    $("laptopLayers").textContent = laptopLayers + " layers";
+    $("pPhoneLayers").textContent = phoneLayers + " layers";
+    $("pLaptopLayers").textContent = laptopLayers + " layers";
+    const share = Math.round((phoneLayers / totalLayers) * 100);
+    $("phoneShare").innerHTML = phoneLayers > 0
+      ? "Phone carries <b>" + share + "%</b> of the model" + (planned ? " (planned)" : "")
+      : "Laptop only";
+    $("pSub").innerHTML = phoneLayers > 0
+      ? (planned
+          ? "Planned: <b>" + phoneLayers + " of " + totalLayers + " layers</b> on the phone once started."
+          : "<b>" + phoneLayers + " of " + totalLayers + " layers</b> run on the phone. The phone is holding and computing real layers of this model, live.")
+      : (planned ? "Planned: laptop only." : "Running on the laptop alone.");
+  }
+  function setSweep(on){
+    if (on && !sweepTimer){
+      sweepTimer = setInterval(() => {
+        for (const segs of [layerSegs, pLayerSegs]){
+          segs.forEach((s) => s.classList.remove("hot"));
+          if (!segs.length) continue;
+          const i = sweepIdx % segs.length;
+          segs[i].classList.add("hot");
+          if (segs[i + 1]) segs[i + 1].classList.add("hot");
+        }
+        sweepIdx++;
+      }, 65);
+    } else if (!on && sweepTimer){
+      clearInterval(sweepTimer); sweepTimer = null;
+      layerSegs.concat(pLayerSegs).forEach((s) => s.classList.remove("hot"));
+    }
+  }
+
+  /* ---------- rolling tok/s + chart ---------- */
+  function rollTps(){
+    if (tpsTween) cancelAnimationFrame(tpsTween);
+    const from = displayedTps, to = targetTps, t0 = performance.now();
+    const step = (ts) => {
+      const k = Math.min(1, (ts - t0) / 650);
+      const e = 1 - Math.pow(1 - k, 3);
+      displayedTps = from + (to - from) * e;
+      const txt = fmt(displayedTps, 1);
+      $("statTps").innerHTML = txt + " <small>tok/s</small>";
+      $("pTps").textContent = txt;
+      if (k < 1) tpsTween = requestAnimationFrame(step);
+    };
+    tpsTween = requestAnimationFrame(step);
+  }
+  function drawChart(){
+    const c = $("chart"); if (!c) return;
+    const ctx = c.getContext("2d");
+    const W = c.width, H = c.height, pad = 12;
+    const ink3 = getComputedStyle(document.documentElement).getPropertyValue("--ink3").trim() || "#A39E8F";
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = ink3; ctx.globalAlpha = 0.35;
+    for (let x = pad; x < W - pad; x += 42)
+      for (let y = pad; y < H - pad; y += 28){ ctx.beginPath(); ctx.arc(x, y, 1.7, 0, 7); ctx.fill(); }
+    ctx.globalAlpha = 1;
+    if (tokHistory.length < 2) return;
+    const peak = Math.max.apply(null, tokHistory.concat([1]));
+    $("chartPeak").textContent = "peak " + fmt(peak, 1) + " tok/s";
+    const stepX = (W - pad * 2) / 59;
+    const y = (v) => H - pad - (v / (peak * 1.18)) * (H - pad * 2);
+    ctx.beginPath();
+    tokHistory.forEach((v, i) => {
+      const x = pad + i * stepX;
+      if (i === 0) ctx.moveTo(x, y(v)); else ctx.lineTo(x, y(v));
+    });
+    ctx.strokeStyle = "#A3E635"; ctx.lineWidth = 3.5; ctx.lineJoin = "round"; ctx.lineCap = "round"; ctx.stroke();
+    ctx.lineTo(pad + (tokHistory.length - 1) * stepX, H - pad);
+    ctx.lineTo(pad, H - pad);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(163,230,53,.10)"; ctx.fill();
+    const last = tokHistory[tokHistory.length - 1];
+    ctx.beginPath();
+    ctx.arc(pad + (tokHistory.length - 1) * stepX, y(last), 5.5, 0, 7);
+    ctx.fillStyle = "#A3E635"; ctx.fill();
+  }
+
+  /* ---------- metrics ---------- */
+  async function refreshMetrics(){
+    try {
+      const m = await api("/api/metrics");
+      lastMetrics = m;
+      const running = m.status === "running";
+      $("modeHint").textContent = running
+        ? (m.mode === "split" ? "split across USB" : m.mode === "mock" ? "mock mode" : "laptop only")
+        : "idle";
+      if (running){
+        targetTps = Number(m.tokens_per_sec) || 0;
+        rollTps();
+        $("statTtft").innerHTML = (m.time_to_first_token_ms != null && m.time_to_first_token_ms >= 0)
+          ? fmt(m.time_to_first_token_ms / 1000, 1) + " <small>s</small>" : "—";
+        $("statTokens").textContent = m.total_tokens != null ? m.total_tokens : "—";
+        tokHistory.push(targetTps);
+        if (tokHistory.length > 60) tokHistory.shift();
+        drawChart();
+        const per = m.per_device || [];
+        const total = per.reduce((a, d) => a + (Number(d.layer_count) || 0), 0);
+        const phone = per.filter((d) => d.device_id !== "laptop").reduce((a, d) => a + (Number(d.layer_count) || 0), 0);
+        if (total > 0) renderLayerMap(phone, total, false);
+      } else {
+        targetTps = 0; displayedTps = 0;
+        $("statTps").textContent = "—"; $("pTps").textContent = "—";
+        $("statTtft").textContent = "—"; $("statTokens").textContent = "—";
+      }
+    } catch (e) { /* metrics never blocks the page */ }
+  }
+
+  /* ---------- devices / memory ---------- */
+  function ramBar(what, usedGb, totalGb, cls){
+    const pct = totalGb > 0 ? Math.min(100, Math.max(0, (usedGb / totalGb) * 100)) : 0;
+    return '<div class="bar-row"><div class="bar-top"><span class="what">' + esc(what) + "</span>" +
+      '<span class="nums"><b>' + fmt(usedGb) + " GB</b> used · " + fmt(Math.max(0, totalGb - usedGb)) +
+      " free of " + fmt(totalGb) + '</span></div><div class="track"><div class="fill ' +
+      (pct > 90 ? "hot" : cls) + '" style="width:' + pct.toFixed(1) + '%"></div></div></div>';
+  }
+  async function refreshDevices(){
+    try {
+      const devs = await api("/api/devices");
+      lastDevices = Array.isArray(devs) ? devs : (devs.devices || []);
+      const laptop = lastDevices.find((d) => d.type === "laptop");
+      const phone = lastDevices.find((d) => d.type === "phone");
+      if (laptop){
+        $("laptopName").textContent = laptop.model || "Laptop";
+        $("laptopSpec").textContent = [laptop.cpu, laptop.cpu_cores ? laptop.cpu_cores + " cores" : "", laptop.gpu_name || ""].filter(Boolean).join(" · ") || "—";
+        const lc = $("laptopConn");
+        lc.textContent = laptop.connection === "connected" ? "Connected" : (laptop.connection || "Unknown");
+        lc.className = "conn" + (laptop.connection === "connected" ? " on" : "");
+      }
+      if (phone){
+        $("phoneName").textContent = phone.model || "Phone";
+        $("phoneSpec").textContent = [phone.os, phone.cpu_cores ? phone.cpu_cores + " cores" : "", fmt(phone.total_ram_gb, 0) + " GB RAM"].filter(Boolean).join(" · ") || "—";
+        const pc = $("phoneConn");
+        const on = phone.connection === "connected";
+        pc.textContent = on ? "Connected · " + (phone.transport || "adb") : (phone.connection || "Unknown");
+        pc.className = "conn" + (on ? " on" : "");
+        $("phoneTemp").innerHTML = phone.temperature_c != null ? fmt(phone.temperature_c, 0) + " <small>°C</small>" : "—";
+        $("phoneBatt").innerHTML = phone.battery_pct != null
+          ? phone.battery_pct + " <small>%</small>" + (phone.charging ? " <small>charging</small>" : "") : "—";
+      } else {
+        $("phoneName").textContent = "No phone";
+        $("phoneSpec").textContent = "Plug in USB, enable USB debugging";
+        $("phoneConn").textContent = "Not connected";
+        $("phoneConn").className = "conn";
+        $("phoneTemp").textContent = "—"; $("phoneBatt").textContent = "—";
+      }
+      let bars = "";
+      if (laptop) bars += ramBar("Laptop RAM", laptop.total_ram_gb - laptop.free_ram_gb, laptop.total_ram_gb, "laptop");
+      if (laptop && laptop.gpu_vram_total_gb) bars += ramBar("GPU VRAM" + (laptop.gpu_name ? " · " + laptop.gpu_name : ""), laptop.gpu_vram_total_gb - (laptop.gpu_vram_free_gb || 0), laptop.gpu_vram_total_gb, "green");
+      if (phone) bars += ramBar("Phone RAM", phone.total_ram_gb - phone.free_ram_gb, phone.total_ram_gb, "accent");
+      $("ramBars").innerHTML = bars || '<div class="quiet small">No devices reported.</div>';
+      renderPreflight();
+    } catch (e) { /* devices never blocks the page */ }
+  }
+
+  /* ---------- start / stop ---------- */
+  let startStopBusy = false;
+  async function doStart(){
+    if (startStopBusy) return;
+    startStopBusy = true;
+    try { await doStartInner(); } finally { startStopBusy = false; }
+  }
+  async function doStartInner(){
+    const model = selectedModel;
+    const fitBad = pf.fit && pf.fit.fit === "does_not_fit";
+    const doctorBad = pf.doctor && pf.doctor.failed > 0;
+    if ((fitBad || doctorBad) && !window.confirm(
+        "Preflight is not green (" + (fitBad ? model + " does not fit" : "doctor checks failing") +
+        "). Start anyway?")) return;
+    tokHistory = []; drawChart();
+    setStatus("starting");
+    log("Starting <b>" + esc(model) + "</b> — phone plus model load, usually 15–60s…", "act");
+    const t0 = Date.now();
+    if (startTimer) clearInterval(startTimer);
+    startTimer = setInterval(() => {
+      const s = Math.floor((Date.now() - t0) / 1000);
+      $("pillText").textContent = "Starting · " + s + "s";
+      if (s === 120) log("Still starting — the 14B legitimately takes a while. Keep waiting.", "act");
+    }, 1000);
+    const finish = () => { if (startTimer){ clearInterval(startTimer); startTimer = null; } };
+    try {
+      await api("/api/start", { method: "POST", body: JSON.stringify({ model: model, force_split: forceSplit, spec: specOn }) });
+      for (let i = 0; i < 300; i++){
+        await new Promise((r) => setTimeout(r, 1000));
+        const st = await refreshStatus();
+        const job = st && st.job;
+        if (job && job.status === "ready"){
+          finish();
+          const name = job.result && job.result.model ? job.result.model : model;
+          log("<b>Ready.</b> " + esc(name) + " is up in " + Math.floor((Date.now() - t0) / 1000) + "s. Chat away.", "ok");
+          refreshMetrics(); refreshDevices(); refreshDoctor();
+          return;
+        }
+        if (job && job.status === "failed"){
+          finish(); setStatus("failed");
+          logError(job.error || { message: "Start failed." });
+          return;
+        }
+      }
+      finish();
+      log("Start timed out after 300s. Check the terminal, then Stop and Start again.", "err");
+      refreshStatus();
+    } catch (e) {
+      finish(); logError(e); refreshStatus();
+    }
+  }
+  async function doStop(){
+    if (startStopBusy) return;
+    startStopBusy = true;
+    try { await doStopInner(); } finally { startStopBusy = false; }
+  }
+  async function doStopInner(){
+    log("Stopping the stack…", "act");
+    try {
+      await api("/api/stop", { method: "POST", body: JSON.stringify({}) });
+      tokHistory = []; drawChart();
+      log("<b>Stopped.</b> Phone and laptop released.", "ok");
+    } catch (e) { logError(e); }
+    refreshStatus(); refreshMetrics(); refreshFit();
+  }
+
+  /* ---------- chat ---------- */
+  const tempRange = $("tempRange"), tokRange = $("tokRange");
+  function syncSampling(){
+    $("tempOut").textContent = Number(tempRange.value).toFixed(2);
+    $("tokOut").textContent = tokRange.value + " tokens";
+  }
+  tempRange.addEventListener("input", syncSampling);
+  tokRange.addEventListener("input", syncSampling);
+  syncSampling();
+
+  function addMsg(cls, text){
+    const empty = $("chatEmpty");
+    if (empty) empty.remove();
+    const div = document.createElement("div");
+    div.className = "msg " + cls;
+    const who = document.createElement("div");
+    who.className = "who";
+    who.textContent = cls === "user" ? "You" : "Model";
+    const body = document.createElement("div");
+    body.className = "body";
+    body.textContent = text || "";
+    div.appendChild(who); div.appendChild(body);
+    chatLog.appendChild(div);
+    chatLog.scrollTop = chatLog.scrollHeight;
+    return body;
+  }
+  async function doChat(text){
+    text = (text || "").trim();
+    if (!text) return;
+    if (generating){ log("Already generating — press Stop or wait for the reply.", "act"); return; }
+    addMsg("user", text);
+    $("pQuestion").textContent = text;
+    $("pLast").textContent = "";
+    if (currentStatus === "starting"){
+      addMsg("assistant", "Still starting — wait for the status to turn green, then chat.");
+      return;
+    }
+    if (currentStatus !== "up"){
+      addMsg("assistant", "The stack is down. Press Start, wait for Ready, then chat.");
+      return;
+    }
+    const body = addMsg("assistant", "");
+    body.classList.add("caret");
+    $("btnSend").disabled = true;
+    $("btnStopGen").hidden = false;
+    generating = true; setSweep(true);
+    chatHistory.push({ role: "user", content: text });
+    chatHistory = chatHistory.slice(-20);
+    chatAbort = new AbortController();
+    try {
+      const res = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: chatAbort.signal,
+        body: JSON.stringify({
+          messages: chatHistory,
+          temperature: Number(tempRange.value),
+          max_tokens: Number(tokRange.value),
+        }),
+      });
+      if (!res.ok){
+        let msg = "HTTP " + res.status;
+        try { const e = await res.json(); msg = (e && e.message) ? e.message : msg; } catch (_) {}
+        body.classList.remove("caret");
+        body.textContent = "Could not chat: " + msg;
+        log("Chat failed: " + esc(msg), "err");
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "", tokens = 0, elapsed = 0, firstAt = null;
+      const sentAt = Date.now();
+      while (true){
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buf += decoder.decode(chunk.value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1){
+          const part = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of part.split("\n")){
+            if (!line.startsWith("data:")) continue;
+            let ev;
+            try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+            if (ev.error){
+              body.classList.remove("caret");
+              body.textContent = "Could not chat: " + (ev.error.message || "error");
+              logError(ev.error);
+              return;
+            }
+            if (ev.token){
+              if (firstAt === null) firstAt = Date.now();
+              body.textContent += ev.token;
+              $("pLast").textContent = body.textContent;
+              chatLog.scrollTop = chatLog.scrollHeight;
+            }
+            if (ev.done){ tokens = ev.tokens || 0; elapsed = ev.elapsed_ms || 0; }
+          }
+        }
+      }
+      body.classList.remove("caret");
+      if (body.textContent) chatHistory.push({ role: "assistant", content: body.textContent });
+      if (tokens || elapsed){
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const ttft = firstAt ? " · first token " + ((firstAt - sentAt) / 1000).toFixed(1) + "s" : "";
+        meta.textContent = tokens + " tokens · " + (elapsed / 1000).toFixed(1) + "s" + ttft +
+          " · creativity " + Number(tempRange.value).toFixed(2);
+        body.appendChild(meta);
+        chatLog.scrollTop = chatLog.scrollHeight;
+      }
+      refreshMetrics();
+    } catch (e) {
+      body.classList.remove("caret");
+      if (e && e.name === "AbortError"){
+        body.textContent += " [stopped]";
+        if (body.textContent.trim()) chatHistory.push({ role: "assistant", content: body.textContent });
+        log("Generation stopped.", "act");
+      } else {
+        body.textContent = "Could not chat: " + (e && e.message ? e.message : String(e));
+        logError(e);
+      }
+    } finally {
+      generating = false; setSweep(false);
+      $("btnSend").disabled = false;
+      $("btnStopGen").hidden = true;
+      chatAbort = null;
+    }
+  }
+  function sendFromMain(){
+    const text = chatInput.value.trim();
+    if (!text) return;
+    chatInput.value = "";
+    doChat(text).then(() => chatInput.focus());
+  }
+  $("btnSend").addEventListener("click", sendFromMain);
+  $("btnStopGen").addEventListener("click", () => { if (chatAbort) chatAbort.abort(); });
+  chatInput.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) sendFromMain(); });
+  $("presets").addEventListener("click", (e) => {
+    const chip = e.target.closest("button[data-prompt]");
+    if (chip) doChat(chip.dataset.prompt);
+  });
+
+  /* ---------- tools ---------- */
+  async function doDoctor(){
+    const out = $("toolOut");
+    out.innerHTML = '<span class="quiet small">Running the 11 checks…</span>';
+    try {
+      const d = await api("/api/doctor");
+      pf.doctor = d; renderPreflight();
+      const allOk = d.passed === d.total;
+      let html = '<div class="verdict"><span class="big ' + (allOk ? "ok" : "bad") + '">' + d.passed + "/" + d.total + " pass</span>" +
+        "<span>" + (allOk ? "Everything the stack needs is in place." : "Some checks failed — details below.") + "</span></div>";
+      html += '<div class="doctor-list checks-list">' + (d.checks || []).map((c) =>
+        '<div class="pf ' + (c.status === "PASS" ? "pass" : "fail") + '"><div class="ic">' + (c.status === "PASS" ? "✓" : "!") + "</div>" +
+        '<div><div class="what">' + esc(c.name) + '</div><div class="detail">' + esc(c.detail || "") + "</div></div>" +
+        '<div class="val">' + esc(c.status) + "</div></div>"
+      ).join("") + "</div>";
+      out.innerHTML = html;
+      log("Health: <b>" + d.passed + "/" + d.total + " pass</b>", allOk ? "ok" : "err");
+    } catch (e) { out.innerHTML = ""; logError(e); }
+  }
+  async function doFit(){
+    const out = $("toolOut");
+    out.innerHTML = '<span class="quiet small">Checking fit for ' + esc(selectedModel) + "…</span>";
+    try {
+      const p = await api("/api/fit?model=" + encodeURIComponent(selectedModel));
+      pf.fit = p; renderPreflight();
+      const verdict = p.fit === "does_not_fit" ? ["Does not fit", "bad"]
+        : p.fit === "fits_split" ? ["Fits, split", "warn"] : ["Fits", "ok"];
+      const phone = (p.assignments || []).filter((a) => a.device === "phone")
+        .reduce((x, a) => x + (Number(a.layer_count) || 0), 0);
+      out.innerHTML = '<div class="verdict"><span class="big ' + verdict[1] + '">' + verdict[0] + "</span>" +
+        "<span>" + esc(selectedModel) + " · " + (p.total_layers || "—") + " layers" +
+        (phone ? " · " + phone + " would go to the phone" : " · laptop alone can hold it") + "</span></div>" +
+        '<div class="quiet" style="margin-top:8px">' + esc(p.reason || "") + "</div>";
+      if (p.total_layers && currentStatus !== "up") renderLayerMap(phone, p.total_layers, true);
+      log("Fit " + esc(selectedModel) + ": <b>" + esc(p.fit) + "</b>");
+    } catch (e) { out.innerHTML = ""; logError(e); }
+  }
+  async function doRam(){
+    const out = $("toolOut");
+    ramCloseArmed = false;
+    out.innerHTML = '<span class="quiet small">Scanning apps — dry run, nothing closed…</span>';
+    try {
+      const r = await api("/api/free-ram", { method: "POST", body: JSON.stringify({ dry_run: true }) });
+      if (!r.count){
+        out.innerHTML = '<div class="verdict"><span class="big ok">Already lean</span><span>No allowlisted apps to close.</span></div>';
+        log("Free RAM: nothing to close.");
+        return;
+      }
+      out.innerHTML = '<div class="verdict"><span class="big warn">' + r.count + " apps</span>" +
+        "<span>closing them frees about <b>" + r.total_mb + " MB</b>. Nothing closed yet.</span></div>" +
+        '<div style="margin-top:13px"><button class="btn" id="btnRamClose" type="button">Close them for real</button></div>';
+      log("Free RAM dry run: <b>" + r.count + " apps, " + r.total_mb + " MB</b> would be freed.");
+      $("btnRamClose").addEventListener("click", async (e) => {
+        if (!ramCloseArmed){
+          ramCloseArmed = true;
+          const btn = e.target;
+          btn.textContent = "Sure? Click again to close";
+          btn.style.borderColor = "var(--red)";
+          btn.style.color = "var(--red)";
+          setTimeout(() => {  // armed confirm expires (audit)
+            if (!ramCloseArmed) return;
+            ramCloseArmed = false;
+            btn.textContent = "Close them for real";
+            btn.style.borderColor = ""; btn.style.color = "";
+          }, 5000);
+          return;
+        }
+        e.target.disabled = true;
+        e.target.textContent = "Closing…";
+        try {
+          const done = await api("/api/free-ram", { method: "POST", body: JSON.stringify({ dry_run: false }) });
+          out.innerHTML = '<div class="verdict"><span class="big ok">Freed</span><span>Closed ' +
+            (done.count != null ? done.count : r.count) + " apps, about <b>" +
+            (done.total_mb != null ? done.total_mb : r.total_mb) + " MB</b> back.</span></div>";
+          log("Free RAM: about <b>" + (done.total_mb != null ? done.total_mb : r.total_mb) + " MB</b> freed.", "ok");
+          refreshDevices(); refreshFit();
+        } catch (err) { logError(err); e.target.disabled = false; }
+      });
+    } catch (e) { out.innerHTML = ""; logError(e); }
+  }
+
+  /* ---------- presenter ---------- */
+  function openPresenter(){
+    $("presenterOverlay").classList.add("open");
+    document.body.style.overflow = "hidden";
+    if (document.documentElement.requestFullscreen)
+      document.documentElement.requestFullscreen().catch(() => {});
+    setTimeout(() => $("pChatInput").focus(), 60);
+  }
+  function closePresenter(){
+    $("presenterOverlay").classList.remove("open");
+    document.body.style.overflow = "";
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  }
+  $("btnPresenter").addEventListener("click", openPresenter);
+  $("btnExitPresenter").addEventListener("click", closePresenter);
+  $("btnPStart").addEventListener("click", doStart);
+  $("btnPStop").addEventListener("click", doStop);
+  let _presenterWasFs = false;
+  document.addEventListener("fullscreenchange", () => {
+    if (document.fullscreenElement) _presenterWasFs = true;
+    else if (_presenterWasFs && $("presenterOverlay").classList.contains("open")){
+      _presenterWasFs = false;
+      closePresenter();  // Esc left fullscreen: close the overlay too
+    }
+  });
+  function sendFromPresenter(){
+    const inp = $("pChatInput");
+    const text = inp.value.trim();
+    if (!text) return;
+    inp.value = "";
+    doChat(text);
+  }
+  $("btnPSend").addEventListener("click", sendFromPresenter);
+  $("pChatInput").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) sendFromPresenter(); });
+
+  /* ---------- command palette ---------- */
+  const ACTIONS = [
+    { label: "Start the stack", sub: selectedModel, keys: "start up run launch", run: () => doStart() },
+    { label: "Stop the stack", sub: "", keys: "stop down kill", run: () => doStop() },
+    { label: "Add model folder", sub: "any .gguf on disk", keys: "model folder add browse gguf", run: () => openFolderPicker() },
+    { label: "Next model", sub: "cycle dropdown", keys: "model next cycle switch", run: () => {
+        if (!modelFiles.length) return;
+        const i = modelFiles.findIndex((m) => m.file === selectedModel);
+        selectModel(modelFiles[(i + 1) % modelFiles.length].file, true);
+      } },
+    { label: "Check health", sub: "11 checks", keys: "doctor health check", run: () => doDoctor() },
+    { label: "Check fit", sub: "will it fit", keys: "fit ram memory plan", run: () => doFit() },
+    { label: "Free RAM", sub: "dry run first", keys: "free ram close apps memory", run: () => doRam() },
+    { label: "Presenter mode", sub: "Esc to exit", keys: "presenter demo fullscreen present", run: () => openPresenter() },
+    { label: "Toggle theme", sub: "paper / ink", keys: "theme dark light paper ink", run: () => $("btnTheme").click() },
+    { label: "Focus chat", sub: "", keys: "chat message ask focus", run: () => chatInput.focus() },
+  ];
+  let paletteSel = 0, paletteShown = [];
+  function renderPalette(q){
+    const query = (q || "").trim().toLowerCase();
+    paletteShown = ACTIONS.filter((a) => !query || (a.label + " " + a.keys).toLowerCase().includes(query));
+    paletteSel = Math.min(paletteSel, Math.max(0, paletteShown.length - 1));
+    $("paletteItems").innerHTML = paletteShown.length
+      ? paletteShown.map((a, i) =>
+          '<button type="button" class="item' + (i === paletteSel ? " sel" : "") + '" data-i="' + i + '">' +
+          esc(a.label) + (a.sub ? '<span class="sub">' + esc(a.sub) + "</span>" : "") + "</button>"
+        ).join("")
+      : '<div class="none">No matching command.</div>';
+  }
+  function openPalette(){
+    $("paletteOverlay").classList.add("open");
+    $("paletteInput").value = "";
+    paletteSel = 0;
+    renderPalette("");
+    setTimeout(() => $("paletteInput").focus(), 40);
+  }
+  function closePalette(){ $("paletteOverlay").classList.remove("open"); }
+  function runPalette(i){
+    const a = paletteShown[i];
+    closePalette();
+    if (a) a.run();
+  }
+  $("btnPalette").addEventListener("click", openPalette);
+  $("paletteBack").addEventListener("click", closePalette);
+  $("paletteInput").addEventListener("input", (e) => { paletteSel = 0; renderPalette(e.target.value); });
+  $("paletteItems").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-i]");
+    if (b) runPalette(Number(b.dataset.i));
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k"){
+      e.preventDefault();
+      $("paletteOverlay").classList.contains("open") ? closePalette() : openPalette();
+      return;
+    }
+    if (e.key === "Escape"){
+      if ($("folderOverlay").classList.contains("open")) closeFolderPicker();
+      else if ($("paletteOverlay").classList.contains("open")) closePalette();
+      else if ($("presenterOverlay").classList.contains("open")) closePresenter();
+      return;
+    }
+    if ($("paletteOverlay").classList.contains("open")){
+      if (e.key === "ArrowDown"){ e.preventDefault(); paletteSel = Math.min(paletteShown.length - 1, paletteSel + 1); renderPalette($("paletteInput").value); }
+      else if (e.key === "ArrowUp"){ e.preventDefault(); paletteSel = Math.max(0, paletteSel - 1); renderPalette($("paletteInput").value); }
+      else if (e.key === "Enter"){ e.preventDefault(); runPalette(paletteSel); }
+      return;
+    }
+    const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement && document.activeElement.tagName || "");
+    if (!typing && !document.querySelector(".overlay.open")
+        && e.key.toLowerCase() === "p" && !e.ctrlKey && !e.metaKey) openPresenter();
+  });
+
+  /* ---------- demo-safe (persisted: an F5 must not resurrect effects) ---------- */
+  let themeBeforeDemo = null;
+  function applyDemoSafe(on, announce){
+    DEMO_SAFE = on;
+    document.body.classList.toggle("demo-safe", DEMO_SAFE);
+    $("demoLbl").textContent = DEMO_SAFE ? "Demo-safe ✓" : "Demo-safe";
+    try { localStorage.setItem("tf-demo-safe", DEMO_SAFE ? "1" : "0"); } catch (_) {}
+    if (DEMO_SAFE){
+      forceSplit = true; renderForceSplit();
+      specOn = false; renderSpec();
+      themeBeforeDemo = document.documentElement.getAttribute("data-theme") || "ink";
+      setTheme("ink", false);
+      const demo = modelFiles.find((m) => (m.file || "").includes("14B"));
+      if (demo) selectModel(demo.file, false);
+      if (announce) log("<b>Demo-safe on:</b> effects off, Ink theme" + (demo ? ", 14B selected" : "") + ".", "ok");
+    } else {
+      if (themeBeforeDemo) setTheme(themeBeforeDemo, false);
+      if (announce) log("Demo-safe off — effects back.", "act");
+    }
+  }
+  $("btnDemo").addEventListener("click", () => applyDemoSafe(!DEMO_SAFE, true));
+  function renderForceSplit(){
+    $("btnForceSplit").setAttribute("aria-pressed", String(forceSplit));
+    $("btnForceSplit").textContent = forceSplit ? "Force split ✓" : "Force split";
+  }
+  $("btnForceSplit").addEventListener("click", () => {
+    forceSplit = !forceSplit;
+    try { localStorage.setItem("tf-force-split", forceSplit ? "1" : "0"); } catch (_) {}
+    renderForceSplit();
+  function renderSpec(){
+    $("btnSpec").setAttribute("aria-pressed", String(specOn));
+    $("btnSpec").textContent = specOn ? "Guess model ✓" : "Guess model";
+  }
+  $("btnSpec").addEventListener("click", () => {
+    specOn = !specOn;
+    try { localStorage.setItem("tf-spec", specOn ? "1" : "0"); } catch (_) {}
+    renderSpec();
+    log(specOn ? "Guess model on: 0.5B draft guesses on the laptop GPU, big model verifies."
+               : "Guess model off.", "act");
+  });
+  renderSpec();
+    log(forceSplit ? "Force split on: phone takes layers even if the model fits the laptop."
+                   : "Force split off: fitting models run laptop-only at native speed.", "act");
+  });
+  renderForceSplit();
+  try { if (localStorage.getItem("tf-demo-safe") === "1") applyDemoSafe(true, false); } catch (_) {}
+
+  /* ---------- wire up + poll ---------- */
+  $("btnStart").addEventListener("click", doStart);
+  $("btnStop").addEventListener("click", doStop);
+  $("btnDoctor").addEventListener("click", doDoctor);
+  $("btnFit").addEventListener("click", doFit);
+  $("btnRam").addEventListener("click", doRam);
+
+  renderLayerMap(0, 0, false);
+  drawChart();
+  log("Ready. Preflight is checking your setup — press <b>Start</b> when it is green.");
+  try {
+    const savedModel = localStorage.getItem("tf-model");
+    if (savedModel && savedModel !== selectedModel) selectModel(savedModel, false);
+  } catch (_) {}
+  refreshStatus(); refreshMetrics(); refreshDevices(); refreshFit(); refreshDoctor();
+  refreshModelList();
+  // Hidden tabs stop polling (status keeps a slow heartbeat): six
+  // tabs used to mean 13 req/s + adb probes (audit2 M1).
+  setInterval(() => { if (!document.hidden) guarded("status", refreshStatus)(); }, 1500);
+  setInterval(() => { if (document.hidden) guarded("status", refreshStatus)(); }, 10000);
+  setInterval(() => { if (!document.hidden) guarded("metrics", refreshMetrics)(); }, 1000);
+  setInterval(() => { if (!document.hidden) guarded("devices", refreshDevices)(); }, 4000);
+  // Doctor/fit are pre-start checks: stop polling them while the stack
+  // is up so they never compete with inference (audit). Model change
+  // and the tool buttons still refresh on demand.
+  setInterval(() => { if (currentStatus !== "up" && !generating) guarded("doctor", refreshDoctor)(); }, 20000);
+  setInterval(() => { if (currentStatus !== "up" && !generating) guarded("fit", refreshFit)(); }, 20000);
+  setInterval(() => { if (currentStatus !== "up") refreshModelList(); }, 30000);
+
+  /* ============================================================
+     Effect modules (React Bits-inspired, vanilla, offline-safe).
+     Each is isolated: a failure here never breaks the app above.
+     ============================================================ */
+  const REDUCED = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function isDark(){ return (document.documentElement.getAttribute("data-theme") || "ink") === "ink"; }
+
+  /* ---------- Lenis-style smooth scroll ----------
+     Wheel moves a target; each frame covers a frame-rate-independent
+     share of the remaining distance. Touch and inner scrollers native. */
+  (function(){
+    try {
+      if (REDUCED) return;
+      let target = window.scrollY, current = window.scrollY, raf = null, last = 0;
+      const maxScroll = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      function loop(ts){
+        const dt = Math.min(0.05, (ts - last) / 1000 || 0.016);
+        last = ts;
+        const k = 1 - Math.exp(-0.095 * 60 * dt);
+        current += (target - current) * k;
+        if (Math.abs(target - current) < 0.1){
+          current = target;
+          window.scrollTo(0, current);
+          raf = null;
+          return;
+        }
+        window.scrollTo(0, current);
+        raf = requestAnimationFrame(loop);
+      }
+      function kick(){ if (!raf){ last = performance.now(); raf = requestAnimationFrame(loop); } }
+      window.addEventListener("wheel", (e) => {
+        if (DEMO_SAFE) return;
+        if (e.ctrlKey || e.metaKey) return;
+        if (document.querySelector(".overlay.open")) return;
+        if (e.target.closest && e.target.closest(".chat-log,.log,.palette .items,.presenter")) return;
+        e.preventDefault();
+        const delta = e.deltaMode === 1 ? e.deltaY * 33
+          : e.deltaMode === 2 ? e.deltaY * window.innerHeight : e.deltaY;
+        target = Math.max(0, Math.min(maxScroll(), target + delta));
+        kick();
+      }, { passive: false });
+      window.addEventListener("scroll", () => {
+        if (!raf){ target = current = window.scrollY; }
+      }, { passive: true });
+      window.__tfScrollTo = (y) => {
+        target = Math.max(0, Math.min(maxScroll(), y));
+        kick();
+      };
+    } catch (e) { /* native scroll still works */ }
+  })();
+  (function(){
+    const cue = $("scrollCue");
+    if (!cue) return;
+    cue.addEventListener("click", () => {
+      const stack = $("stack");
+      if (!stack) return;
+      const y = stack.getBoundingClientRect().top + window.scrollY - 8;
+      if (window.__tfScrollTo) window.__tfScrollTo(y);
+      else window.scrollTo({ top: y, behavior: "smooth" });
+    });
+  })();
+
+  /* ---------- Silk shader background (WebGL fbm) ---------- */
+  (function(){
+    try {
+      const canvas = $("silk");
+      const gl = canvas.getContext("webgl", { antialias: false, depth: false });
+      if (!gl) return;
+      const vs = "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
+      const fs = [
+        "precision highp float;",
+        "uniform vec2 uRes;uniform float uTime;uniform float uDark;",
+        "float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}",
+        "float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);",
+        "return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}",
+        "float fbm(vec2 p){float v=0.,a=.5;for(int i=0;i<5;i++){v+=a*noise(p);p*=2.03;a*=.5;}return v;}",
+        "void main(){",
+        "vec2 uv=(gl_FragCoord.xy*2.-uRes)/min(uRes.x,uRes.y);",
+        "float t=uTime*.045;",
+        "vec2 q=vec2(fbm(uv*1.35+t),fbm(uv*1.35-t));",
+        "vec2 r=vec2(fbm(uv*1.35+q*1.9+vec2(1.7,9.2)+t*.7),fbm(uv*1.35+q*1.9+vec2(8.3,2.8)-t*.6));",
+        "float f=fbm(uv*1.35+r*2.3);",
+        "vec3 base=mix(vec3(.93,.91,.86),vec3(.033,.033,.038),uDark);",
+        "vec3 col=base;",
+        "col=mix(col,vec3(.36,.55,.93)*mix(.34,.5,uDark),smoothstep(.32,.88,f)*.40);",
+        "col=mix(col,vec3(1.,.30,0.)*mix(.36,.55,uDark),smoothstep(.42,.98,length(q))*.36);",
+        "col=mix(col,vec3(.64,.90,.21)*mix(.22,.38,uDark),smoothstep(.52,1.,r.x)*.24);",
+        "col*=mix(.8,1.,smoothstep(2.,.35,length(uv)));",
+        "gl_FragColor=vec4(col,1.);}"
+      ].join("\n");
+      function shader(type, src){
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      }
+      const prog = gl.createProgram();
+      gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+      gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, "p");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      const uRes = gl.getUniformLocation(prog, "uRes");
+      const uTime = gl.getUniformLocation(prog, "uTime");
+      const uDark = gl.getUniformLocation(prog, "uDark");
+      function resize(){
+        const scale = 0.5;
+        canvas.width = Math.max(2, Math.round(window.innerWidth * scale));
+        canvas.height = Math.max(2, Math.round(window.innerHeight * scale));
+        gl.viewport(0, 0, canvas.width, canvas.height);
+      }
+      window.addEventListener("resize", resize);
+      resize();
+      const t0 = performance.now();
+      let heroVisible = true, lastDraw = 0;
+      if ("IntersectionObserver" in window){
+        const hero = document.querySelector(".hero");
+        if (hero) new IntersectionObserver((es) => { heroVisible = es[0].isIntersecting; }).observe(hero);
+      }
+      (function frame(ts){
+        requestAnimationFrame(frame);
+        if (document.hidden || DEMO_SAFE || !heroVisible) return;
+        if (document.querySelector(".overlay.open")) return;
+        if (ts - lastDraw < 33) return;  // 30fps cap: ambient, not gameplay
+        lastDraw = ts;
+        gl.uniform2f(uRes, canvas.width, canvas.height);
+        gl.uniform1f(uTime, REDUCED ? 12 : (performance.now() - t0) / 1000);
+        gl.uniform1f(uDark, isDark() ? 1 : 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      })();
+    } catch (e) { /* plain background still fine */ }
+  })();
+
+  /* ---------- Hero 3D particle tether ----------
+     Two point-sphere nodes (laptop blue, phone orange) with a stream
+     of particles crossing between them. Speed/density follow the
+     real stack state: idle when down, steady when up, fast + lime
+     while generating. Mouse tilts the scene. */
+  (function(){
+    try {
+      const canvas = $("heroCanvas");
+      const ctx = canvas.getContext("2d");
+      let W = 0, H = 0, visible = true;
+      let tiltX = 0, tiltY = 0, targetTiltX = 0, targetTiltY = 0;
+      function sphere(n){
+        const pts = [];
+        const golden = Math.PI * (3 - Math.sqrt(5));
+        for (let i = 0; i < n; i++){
+          const y = 1 - (i / (n - 1)) * 2;
+          const rad = Math.sqrt(Math.max(0, 1 - y * y));
+          const theta = golden * i;
+          pts.push([Math.cos(theta) * rad, y, Math.sin(theta) * rad]);
+        }
+        return pts;
+      }
+      const laptopPts = sphere(300), phonePts = sphere(220);
+      let stream = [];
+      function resize(){
+        const r = canvas.getBoundingClientRect();
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        W = r.width; H = r.height;
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      window.addEventListener("resize", resize);
+      resize();
+      if ("IntersectionObserver" in window){
+        new IntersectionObserver((es) => { visible = es[0].isIntersecting; }).observe(canvas);
+      }
+      window.addEventListener("mousemove", (e) => {
+        targetTiltY = (e.clientX / window.innerWidth - 0.5) * 0.55;
+        targetTiltX = (e.clientY / window.innerHeight - 0.5) * 0.35;
+      }, { passive: true });
+      function project(p, cx, cy, R, rotY, rotX){
+        let [x, y, z] = p;
+        const cyv = Math.cos(rotY), syv = Math.sin(rotY);
+        [x, z] = [x * cyv - z * syv, x * syv + z * cyv];
+        const cxv = Math.cos(rotX), sxv = Math.sin(rotX);
+        [y, z] = [y * cxv - z * sxv, y * sxv + z * cxv];
+        const f = 3.2, s = f / (f + z);
+        return [cx + x * R * s, cy + y * R * s, z, s];
+      }
+      function drawNode(pts, cx, cy, R, rotY, rotX, rgb, label){
+        for (const p of pts){
+          const [sx, sy, z, s] = project(p, cx, cy, R, rotY, rotX);
+          const a = 0.18 + (1 - (z + 1) / 2) * 0.75;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 1.5 * s, 0, 7);
+          ctx.fillStyle = "rgba(" + rgb + "," + a.toFixed(3) + ")";
+          ctx.fill();
+        }
+        ctx.font = "700 11px ui-monospace, Consolas, monospace";
+        ctx.textAlign = "center";
+        ctx.fillStyle = "rgba(" + rgb + ",.9)";
+        ctx.fillText(label, cx, cy + R + 30);
+      }
+      const BLUE = "91,141,239", ORANGE = "255,77,0", LIME = "163,230,53", GREY = "140,138,128";
+      let lastSpawn = 0;
+      function frame(ts){
+        requestAnimationFrame(frame);
+        if (!visible || document.hidden || !W || DEMO_SAFE) return;
+        tiltX += (targetTiltX - tiltX) * 0.045;
+        tiltY += (targetTiltY - tiltY) * 0.045;
+        ctx.clearRect(0, 0, W, H);
+        const wide = W > 760;
+        const lx = W * (wide ? 0.24 : 0.26), px = W * (wide ? 0.78 : 0.76);
+        const cy = H * (wide ? 0.54 : 0.62);
+        const R = Math.min(W, H) * (wide ? 0.155 : 0.13);
+        const rot = REDUCED ? 0.6 : ts / 5200;
+        const up = currentStatus === "up";
+        // connecting arc
+        const mx = (lx + px) / 2, my = cy - R * 1.15;
+        ctx.beginPath();
+        ctx.moveTo(lx, cy);
+        ctx.quadraticCurveTo(mx, my, px, cy);
+        ctx.strokeStyle = up ? "rgba(" + LIME + ",.28)" : "rgba(" + GREY + ",.22)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 6]);
+        ctx.lineDashOffset = REDUCED ? 0 : -ts / 40;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // stream particles
+        const interval = generating ? 55 : up ? 240 : 900;
+        if (ts - lastSpawn > interval && stream.length < 90){
+          lastSpawn = ts;
+          stream.push({ t: 0, lane: (Math.random() - 0.5) * R * 0.9,
+            speed: (generating ? 0.010 : up ? 0.0055 : 0.0028) * (0.8 + Math.random() * 0.5) });
+        }
+        stream = stream.filter((s) => {
+          s.t += s.speed;
+          if (s.t >= 1) return false;
+          const t = s.t, u = 1 - t;
+          const x = u * u * lx + 2 * u * t * mx + t * t * px;
+          const y = u * u * cy + 2 * u * t * (my + s.lane) + t * t * cy;
+          const col = generating ? LIME : up ? (t < 0.5 ? BLUE : ORANGE) : GREY;
+          const a = Math.sin(t * Math.PI);
+          ctx.beginPath();
+          ctx.arc(x, y, generating ? 2.6 : 2, 0, 7);
+          ctx.fillStyle = "rgba(" + col + "," + (0.25 + a * 0.75).toFixed(3) + ")";
+          ctx.fill();
+          return true;
+        });
+        drawNode(laptopPts, lx, cy, R, rot + tiltY, tiltX, BLUE, "L A P T O P");
+        drawNode(phonePts, px, cy, R * 0.8, -rot * 1.25 + tiltY, tiltX, ORANGE, "P H O N E");
+      }
+      requestAnimationFrame(frame);
+    } catch (e) { /* hero still reads fine without it */ }
+  })();
+
+  /* ---------- DecryptedText ---------- */
+  function decrypt(el, text, dur){
+    if (!el || REDUCED){ if (el) el.textContent = text; return; }
+    const chars = "!<>-_\\/[]{}=+*^?#01";
+    const t0 = performance.now();
+    (function step(ts){
+      const k = Math.min(1, (ts - t0) / (dur || 900));
+      const solved = Math.floor(k * text.length);
+      let out = text.slice(0, solved);
+      for (let i = solved; i < text.length; i++)
+        out += text[i] === " " ? " " : chars[Math.floor(Math.random() * chars.length)];
+      el.textContent = out;
+      if (k < 1) requestAnimationFrame(step);
+      else el.textContent = text;
+    })(t0);
+  }
+  (function(){
+    const a = $("titleTether"), b = $("titleFlow");
+    setTimeout(() => { decrypt(a, "Tether", 850); decrypt(b, "Flow", 850); }, 180);
+    const title = document.querySelector("h1.title");
+    if (title) title.addEventListener("mouseenter", () => {
+      decrypt(a, "Tether", 620); decrypt(b, "Flow", 620);
+    });
+  })();
+
+  /* ---------- BlurText word reveal (hero sub) ---------- */
+  (function(){
+    try {
+      const el = $("heroSub");
+      if (!el || REDUCED) return;
+      let idx = 0;
+      function split(node){
+        Array.from(node.childNodes).forEach((child) => {
+          if (child.nodeType === 3){
+            const frag = document.createDocumentFragment();
+            child.textContent.split(/(\s+)/).forEach((part) => {
+              if (!part) return;
+              if (/^\s+$/.test(part)){ frag.appendChild(document.createTextNode(" ")); return; }
+              const s = document.createElement("span");
+              s.className = "word";
+              s.style.animationDelay = (0.35 + idx++ * 0.045) + "s";
+              s.textContent = part;
+              frag.appendChild(s);
+            });
+            node.replaceChild(frag, child);
+          } else if (child.nodeType === 1) split(child);
+        });
+      }
+      split(el);
+    } catch (e) { /* sub still readable */ }
+  })();
+
+  /* ---------- ScrollReveal + heading decrypt ---------- */
+  (function(){
+    const els = document.querySelectorAll(".reveal");
+    if (REDUCED || !("IntersectionObserver" in window)){
+      els.forEach((el) => el.classList.add("in"));
+      return;
+    }
+    els.forEach((el, i) => { el.style.transitionDelay = ((i % 4) * 70) + "ms"; });
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((en) => {
+        if (!en.isIntersecting) return;
+        en.target.classList.add("in");
+        en.target.querySelectorAll(".decrypt").forEach((h) => decrypt(h, h.dataset.text || h.textContent, 750));
+        io.unobserve(en.target);
+      });
+    }, { threshold: 0.12 });
+    els.forEach((el) => io.observe(el));
+    // Failsafe (audit): the dashboard must never stay invisible because
+    // an observer callback never fired.
+    setTimeout(() => els.forEach((el) => el.classList.add("in")), 2500);
+  })();
+
+  /* ---------- BorderGlow + spotlight tracking ---------- */
+  (function(){
+    let raf = null, lastEvent = null;
+    const cards = Array.from(document.querySelectorAll(".card"));
+    document.addEventListener("mousemove", (e) => {
+      if (DEMO_SAFE) return;
+      lastEvent = e;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        const ev = lastEvent;
+        cards.forEach((card) => {
+          const r = card.getBoundingClientRect();
+          if (r.bottom < 0 || r.top > window.innerHeight) return;
+          const x = ev.clientX - r.left, y = ev.clientY - r.top;
+          card.style.setProperty("--mx", x + "px");
+          card.style.setProperty("--my", y + "px");
+          const angle = Math.atan2(y - r.height / 2, x - r.width / 2) * 180 / Math.PI + 90;
+          card.style.setProperty("--angle", angle + "deg");
+        });
+      });
+    }, { passive: true });
+  })();
+
+  /* ---------- ClickSpark ---------- */
+  (function(){
+    if (REDUCED) return;
+    const colors = ["#FF4D00", "#A3E635", "#5B8DEF"];
+    document.addEventListener("pointerdown", (e) => {
+      if (!e.target.closest || !e.target.closest(".btn.primary,.chip")) return;
+      for (let i = 0; i < 10; i++){
+        const s = document.createElement("span");
+        s.className = "spark";
+        s.style.background = colors[i % colors.length];
+        s.style.left = e.clientX + "px";
+        s.style.top = e.clientY + "px";
+        document.body.appendChild(s);
+        const ang = (i / 10) * Math.PI * 2 + Math.random() * 0.5;
+        const dist = 26 + Math.random() * 30;
+        s.animate([
+          { transform: "translate(0,0) scale(1)", opacity: 1 },
+          { transform: "translate(" + Math.cos(ang) * dist + "px," + Math.sin(ang) * dist + "px) scale(0)", opacity: 0 }
+        ], { duration: 480 + Math.random() * 220, easing: "cubic-bezier(.22,1,.36,1)" })
+          .onfinish = () => s.remove();
+      }
+    }, { passive: true });
+  })();
+</script>
+</body>
+</html>
